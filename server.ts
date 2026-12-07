@@ -29,7 +29,7 @@ import {
   generateStructuredResearchReport,
   summarizeNewsWithAI,
 } from './server/aiAnalyst';
-import { aiBrain, AI_BRAIN_MODEL, AI_BRAIN_LABEL, isGeminiConfigured } from './server/aiBrain';
+import { aiBrain, AI_BRAIN_MODEL, AI_BRAIN_LABEL, isGeminiConfigured, resolveGeminiApiKey } from './server/aiBrain';
 import { getMigrationHistory } from './server/migrations';
 import {
   createVerifiedBackup,
@@ -1397,8 +1397,8 @@ async function bootstrap() {
       toolsUsed: JSON.parse(m.tools_used_json || '[]'),
       createdAt: m.created_at,
     }));
-    const configured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
-    res.json({ messages, configured });
+    const { key, sourceVar } = resolveGeminiApiKey();
+    res.json({ messages, configured: Boolean(key), sourceVar });
   });
 
   app.post('/api/ai/chat', async (req, res) => {
@@ -1750,7 +1750,7 @@ async function bootstrap() {
     const bot = botEngine.getState();
     const logs = db.prepare(`SELECT * FROM system_logs ORDER BY created_at DESC LIMIT 60`).all();
     const auditLogs = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 40`).all();
-    const aiConfigured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
+    const aiConfigured = isGeminiConfigured();
 
     res.json({
       backend: { status: 'healthy', uptimeSec: Math.round(process.uptime()), port: PORT },
@@ -1760,6 +1760,7 @@ async function bootstrap() {
       brokers,
       aiProvider: {
         status: aiConfigured ? 'configured' : 'not_configured',
+        sourceVar: resolveGeminiApiKey().sourceVar,
         model: AI_BRAIN_MODEL,
         modelLabel: AI_BRAIN_LABEL,
         brainMode: aiBrain.getStatus().mode,

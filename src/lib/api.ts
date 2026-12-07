@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'qp_offline_cache:';
-const SENSITIVE_PREFIXES = ['/api/auth', '/api/connections', '/api/system', '/api/settings'];
+const SENSITIVE_PREFIXES = ['/api/auth', '/api/connections', '/api/system', '/api/settings', '/api/ai', '/api/brain'];
 
 // Session Bearer token lives strictly in JavaScript memory (never written to localStorage/sessionStorage).
 let memoryAuthToken: string | null = null;

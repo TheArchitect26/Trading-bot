@@ -36,20 +36,51 @@ export interface AIBrainTrainingProposal {
 
 type BrainBroadcastFn = (event: string, payload: any) => void;
 
+const GEMINI_ENV_ALIASES = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY', 'GEMINI_KEY'];
+const PLACEHOLDER_KEYS = new Set(['MY_GEMINI_API_KEY', 'YOUR_GEMINI_API_KEY', 'REPLACE_ME', 'CHANGEME']);
+
 function cleanSecret(val?: string | null): string {
   if (!val) return '';
-  return val.trim().replace(/^["']|["']$/g, '').trim();
+  let cleaned = val.trim().replace(/^["']|["']$/g, '').trim();
+  // Strip accidental "GEMINI_API_KEY=" / "GOOGLE_API_KEY=" prefix if pasted into a host value field
+  cleaned = cleaned.replace(/^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_API_KEY)\s*=\s*/i, '').trim();
+  cleaned = cleaned.replace(/^["']|["']$/g, '').trim();
+  return cleaned;
+}
+
+export function resolveGeminiApiKey(): { key: string; sourceVar: string | null } {
+  for (const name of GEMINI_ENV_ALIASES) {
+    const candidate = cleanSecret(process.env[name]);
+    if (candidate && !PLACEHOLDER_KEYS.has(candidate.toUpperCase())) {
+      return { key: candidate, sourceVar: name };
+    }
+  }
+  // Fallback for accidental leading/trailing whitespace or lowercase variable names in host panels
+  const aliasSet = new Set(GEMINI_ENV_ALIASES);
+  for (const envName of Object.keys(process.env)) {
+    const normalized = envName.trim().toUpperCase();
+    if (!aliasSet.has(normalized)) continue;
+    const candidate = cleanSecret(process.env[envName]);
+    if (candidate && !PLACEHOLDER_KEYS.has(candidate.toUpperCase())) {
+      return { key: candidate, sourceVar: normalized };
+    }
+  }
+  return { key: '', sourceVar: null };
+}
+
+export function getGeminiApiKey(): string {
+  return resolveGeminiApiKey().key;
 }
 
 export function isGeminiConfigured(): boolean {
-  const key = cleanSecret(process.env.GEMINI_API_KEY);
-  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+  return Boolean(resolveGeminiApiKey().key);
 }
 
 function getClient(): GoogleGenAI | null {
-  if (!isGeminiConfigured()) return null;
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return null;
   return new GoogleGenAI({
-    apiKey: cleanSecret(process.env.GEMINI_API_KEY),
+    apiKey,
     httpOptions: {
       headers: {
         'User-Agent': 'aistudio-build',
@@ -186,9 +217,11 @@ class QuantAIBrain {
       // Table might not exist in isolated partial DB tests
     }
 
+    const { sourceVar } = resolveGeminiApiKey();
     const active = configured && cfg.enabled;
     return {
       configured,
+      sourceVar,
       connected: configured && this.lastVerifyOk !== false,
       active,
       mode: active ? 'ACTIVE_COPILOT' : configured ? 'STANDBY' : 'NOT_CONFIGURED',

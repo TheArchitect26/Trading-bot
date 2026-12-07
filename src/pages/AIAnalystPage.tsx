@@ -81,7 +81,7 @@ export const AIAnalystPage: React.FC = () => {
       apiFetch('/api/brain/status').catch(() => null),
     ]);
     setMessages(histRes.messages || []);
-    setConfigured(Boolean(histRes.configured));
+    setConfigured(Boolean(histRes.configured || brainRes?.configured));
     const rList = repRes.reports || [];
     setReports(rList);
     if (rList.length > 0 && !selectedReport) setSelectedReport(rList[0]);
@@ -260,7 +260,7 @@ export const AIAnalystPage: React.FC = () => {
         <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-600 dark:text-amber-300 flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>
-            <strong>GEMINI_API_KEY</strong> is not set: active AI Brain and chat are on standby, while <strong>Structured 7-Section Reports</strong> &amp; <strong>Daily/EOD Briefings</strong> generate deterministic tool-backed telemetry reports.
+            <strong>GEMINI_API_KEY</strong> is not set in the running container: active AI Brain and chat are on standby, while <strong>Structured 7-Section Reports</strong> &amp; <strong>Daily/EOD Briefings</strong> generate deterministic tool-backed telemetry reports. Add <code>GEMINI_API_KEY</code> (or <code>GOOGLE_API_KEY</code>) to your service <strong>Variables</strong> and click <strong>Deploy / Restart</strong> to activate.
           </span>
         </div>
       )}

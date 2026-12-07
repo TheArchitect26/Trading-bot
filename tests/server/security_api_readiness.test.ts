@@ -163,16 +163,43 @@ test('Trades ledger schema, encrypted credential vault flagging, and live/paper 
     assert.equal(authMod.consumeWsTicket(ticket), false);
     assert.equal(authMod.consumeWsTicket('nonexistent-ticket'), false);
 
-    // Non-array articleIds input to summarizeNewsWithAI must not throw TypeError
+    // Verify resolveGeminiApiKey handles aliases, quotes, accidental prefixes, whitespace, and rejects placeholders
     const prevGeminiKey = process.env.GEMINI_API_KEY;
-    process.env.GEMINI_API_KEY = 'unit_test_offline_placeholder';
+    const prevGoogleKey = process.env.GOOGLE_API_KEY;
     try {
+      const brainMod = await import('../../server/aiBrain');
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.GOOGLE_API_KEY;
+      assert.equal(brainMod.isGeminiConfigured(), false);
+
+      process.env.GEMINI_API_KEY = '"MY_GEMINI_API_KEY"';
+      assert.equal(brainMod.isGeminiConfigured(), false);
+
+      process.env.GEMINI_API_KEY = '  "GEMINI_API_KEY=AIzaUnitTest123"  ';
+      assert.equal(brainMod.getGeminiApiKey(), 'AIzaUnitTest123');
+      assert.equal(brainMod.resolveGeminiApiKey().sourceVar, 'GEMINI_API_KEY');
+
+      delete process.env.GEMINI_API_KEY;
+      process.env.GOOGLE_API_KEY = 'AIzaAliasTest456';
+      assert.equal(brainMod.getGeminiApiKey(), 'AIzaAliasTest456');
+      assert.equal(brainMod.resolveGeminiApiKey().sourceVar, 'GOOGLE_API_KEY');
+      delete process.env.GOOGLE_API_KEY;
+
+      process.env['gemini_api_key '] = 'AIzaTrimmedName789';
+      assert.equal(brainMod.getGeminiApiKey(), 'AIzaTrimmedName789');
+      delete process.env['gemini_api_key '];
+
+      // Non-array articleIds input to summarizeNewsWithAI must not throw TypeError
+      process.env.GEMINI_API_KEY = 'unit_test_offline_placeholder';
       const aiMod = await import('../../server/aiAnalyst');
       const emptySummaries = await aiMod.summarizeNewsWithAI({ bad: 'object' } as any);
       assert.deepEqual(emptySummaries, []);
     } finally {
+      delete process.env['gemini_api_key '];
       if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevGoogleKey === undefined) delete process.env.GOOGLE_API_KEY;
+      else process.env.GOOGLE_API_KEY = prevGoogleKey;
     }
 
     dbMod.db.close();

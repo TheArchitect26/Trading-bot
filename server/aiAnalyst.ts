@@ -5,6 +5,7 @@ import { marketData } from './providers/marketData';
 import { botEngine } from './botEngine';
 import { pythonEngine } from './pythonBridge';
 import { checkUpcomingCatalysts } from './researchService';
+import { getGeminiApiKey, isGeminiConfigured } from './aiBrain';
 
 export type AIResearchRole = 'MARKET ANALYST' | 'STRATEGY RESEARCHER' | 'RISK OFFICER' | 'PERFORMANCE REVIEWER';
 
@@ -27,8 +28,8 @@ export interface StructuredResearchReport {
 }
 
 function getClient(): GoogleGenAI | null {
-  const key = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, '').trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') return null;
+  const key = getGeminiApiKey();
+  if (!key) return null;
   return new GoogleGenAI({
     apiKey: key,
     httpOptions: {
@@ -404,7 +405,7 @@ function buildDeterministicFallbackSections(
     counterargument: 'Simulated market paths and limited live paper trade history reduce statistical confidence; historical regime relationships can break abruptly during macro surprises.',
     riskFactors: `Active risk constraints enforce ${riskBot.riskConfig?.maxDailyLossPct ?? 2}% daily loss cap, ${riskBot.riskConfig?.maxPortfolioDrawdownPct ?? 5}% max drawdown, and ${(catHyp.events || []).filter((e: any) => e.impact_level === 'HIGH').length} upcoming HIGH-impact reference catalysts.`,
     scenarios: 'Bull/Base Scenario: Regime persists with controlled volatility allowing validated strategies normal sizing. Bear/Stress Scenario: Correlation spikes above 0.80 or high-impact catalyst gap triggers deterministic Risk Engine caps.',
-    confidence: `Medium-Low (Deterministic telemetry summary; GEMINI_API_KEY ${process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY' ? 'fallback' : 'not configured'}).`,
+    confidence: `Medium-Low (Deterministic telemetry summary; GEMINI_API_KEY ${isGeminiConfigured() ? 'fallback' : 'not configured'}).`,
     actionStatus: 'READ-ONLY ADVISORY ONLY — No trades executed, no orders modified, and no deterministic risk limits altered.',
   };
 }
