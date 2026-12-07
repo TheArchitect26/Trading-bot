@@ -13,9 +13,126 @@ const dbParentDir = path.dirname(DB_PATH);
 if (!fs.existsSync(dbParentDir)) {
   fs.mkdirSync(dbParentDir, { recursive: true });
 }
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+export let dbRecoveryNotice: string | null = null;
+
+function isCorruptSqliteError(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code || '';
+  const msg = String((err as { message?: string } | null)?.message || '');
+  return (
+    code === 'SQLITE_CORRUPT' ||
+    code === 'SQLITE_NOTADB' ||
+    code === 'SQLITE_IOERR_SHORT_READ' ||
+    /database disk image is malformed|file is not a database/i.test(msg)
+  );
+}
+
+function quarantineCorruptFiles(targetPath: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const quarantinedBase = `${targetPath}.corrupt-${stamp}`;
+  for (const suffix of ['', '-wal', '-shm']) {
+    const src = `${targetPath}${suffix}`;
+    if (fs.existsSync(src)) {
+      try {
+        fs.renameSync(src, `${quarantinedBase}${suffix}`);
+      } catch {
+        // Ignore rename failure if already absent
+      }
+    }
+  }
+  return quarantinedBase;
+}
+
+function tryRestoreLatestBackup(targetPath: string): string | null {
+  const candidateDirs = [
+    process.env.QUANTPILOT_BACKUP_DIR ? path.resolve(process.env.QUANTPILOT_BACKUP_DIR) : '',
+    path.join(path.dirname(targetPath), 'backups'),
+    path.resolve(process.cwd(), 'backups'),
+  ].filter(Boolean);
+
+  const candidates: Array<{ file: string; mtimeMs: number }> = [];
+  for (const dir of candidateDirs) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.endsWith('.db')) continue;
+        const full = path.join(dir, name);
+        const st = fs.statSync(full);
+        if (st.isFile() && st.size >= 4096) {
+          candidates.push({ file: full, mtimeMs: st.mtimeMs });
+        }
+      }
+    } catch {
+      // Ignore unreadable backup dir
+    }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  for (const c of candidates) {
+    let probe: Database.Database | null = null;
+    try {
+      probe = new Database(c.file, { readonly: true, fileMustExist: true });
+      const check = probe.pragma('quick_check(1)', { simple: true });
+      probe.close();
+      probe = null;
+      if (String(check).toLowerCase() === 'ok') {
+        fs.copyFileSync(c.file, targetPath);
+        return c.file;
+      }
+    } catch {
+      try {
+        probe?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function configurePragmas(conn: Database.Database) {
+  conn.pragma('busy_timeout = 5000');
+  conn.pragma('journal_mode = WAL');
+  conn.pragma('synchronous = FULL');
+  conn.pragma('wal_autocheckpoint = 200');
+  conn.pragma('foreign_keys = ON');
+  const quick = conn.pragma('quick_check(1)', { simple: true });
+  if (String(quick).toLowerCase() !== 'ok') {
+    const err = new Error(`SQLite quick_check failed: ${String(quick)}`) as Error & { code?: string };
+    err.code = 'SQLITE_CORRUPT';
+    throw err;
+  }
+}
+
+function openHealthyDatabase(targetPath: string): Database.Database {
+  let conn: Database.Database | null = null;
+  try {
+    conn = new Database(targetPath);
+    configurePragmas(conn);
+    return conn;
+  } catch (err) {
+    try {
+      conn?.close();
+    } catch {
+      // ignore close error on corrupt handle
+    }
+    if (!isCorruptSqliteError(err)) {
+      throw err;
+    }
+    const quarantined = quarantineCorruptFiles(targetPath);
+    const restoredFrom = tryRestoreLatestBackup(targetPath);
+    if (restoredFrom) {
+      dbRecoveryNotice = `Recovered malformed SQLite database from backup (${path.basename(restoredFrom)}). Original preserved at ${path.basename(quarantined)}.`;
+    } else {
+      dbRecoveryNotice = `Quarantined malformed SQLite database (${path.basename(quarantined)}) and initialized a fresh database.`;
+    }
+    console.warn(`[DB Recovery] ${dbRecoveryNotice}`);
+    const fresh = new Database(targetPath);
+    configurePragmas(fresh);
+    return fresh;
+  }
+}
+
+export const db = openHealthyDatabase(DB_PATH);
 
 // Server-side ephemeral key fallback if SESSION_SECRET is unset (never stored in client or repo)
 const ENV_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
