@@ -1,0 +1,6 @@
+{
+  "name": "QuantPilot",
+  "description": "Personal AI-assisted quantitative trading research, backtesting, risk management, and automated paper trading platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
