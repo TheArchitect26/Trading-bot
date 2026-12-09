@@ -97,6 +97,7 @@ def handle_request(method: str, params: Dict[str, Any]) -> Any:
                 has_pos = sym in open_symbols
                 ev = evaluate_strategy_on_bars(s, bars, bench, has_open_position=has_pos)
                 if ev["action"] in ("BUY", "SELL"):
+                    is_ext = sym in ext and len(ext[sym]) >= 30
                     meta = next((a for a in ASSET_UNIVERSE if a["symbol"] == sym), {"symbol": sym, "sector": "Custom", "assetClass": "stock"})
                     signals.append({
                         "symbol": sym,
@@ -112,6 +113,8 @@ def handle_request(method: str, params: Dict[str, Any]) -> Any:
                         "sector": meta.get("sector", "Other"),
                         "assetClass": meta.get("assetClass", "stock"),
                         "atrPct": round((ev["indicators"].get("atr14", 1.0) / max(0.01, ev["price"])) * 100.0, 2),
+                        "isSimulated": not is_ext,
+                        "dataSource": "live_api" if is_ext else "demo_sim",
                     })
         signals.sort(key=lambda x: x["confidence"], reverse=True)
         return {"signals": signals}

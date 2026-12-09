@@ -39,10 +39,18 @@ export const SystemMonitorPage: React.FC = () => {
       detail: `${health.trainer?.readiness?.symbolsReady ?? 0}/${health.trainer?.readiness?.symbolsTotal ?? 0} symbols >= ${health.trainer?.minBarsRequired ?? 250} real bars`,
     },
     {
-      name: 'Gemini AI Provider',
+      name: 'AI Brain Provider',
       status: health.aiProvider.status,
       detail: `Active: ${health.aiProvider.model}${
         aiProbe?.fallbackUsed ? ` (fallback from ${health.aiProvider.configuredModel})` : ''
+      } · OpenRouter: ${
+        health.aiProvider.openRouterConfigured
+          ? health.aiProvider.activeProvider === 'openrouter'
+            ? 'ACTIVE'
+            : health.aiProvider.openRouterProbe?.ok
+            ? 'READY'
+            : 'STANDBY'
+          : 'NOT SET'
       }`,
     },
     { name: 'Automated Bot Worker', status: health.bot.status, detail: `Errors: ${health.bot.errorCount} · Last scan ${formatTimeAgo(health.bot.lastScanAt)}` },
@@ -99,7 +107,8 @@ export const SystemMonitorPage: React.FC = () => {
               {aiProbe?.warning || `AI model probe unsuccessful for ${health.aiProvider?.configuredModel}.`}
             </div>
             <div className="mt-1 text-[11px] opacity-80">
-              Configured: {health.aiProvider?.configuredModel} · Active: {health.aiProvider?.model} · Fallbacks:{' '}
+              Configured: {health.aiProvider?.configuredModel} · Active: {health.aiProvider?.model} · OpenRouter:{' '}
+              {health.aiProvider?.openRouterConfigured ? health.aiProvider?.openRouterModel : 'not set'} · Fallbacks:{' '}
               {(health.aiProvider?.fallbackModels || []).join(', ') || 'none'}
             </div>
           </div>

@@ -49,8 +49,11 @@ import {
   AI_BRAIN_LABEL,
   getAiModelFallbackList,
   getConfiguredAiModel,
+  isAnyAiProviderConfigured,
   isGeminiConfigured,
+  isOpenRouterConfigured,
   resolveGeminiApiKey,
+  resolveOpenRouterApiKey,
 } from './server/aiBrain';
 import { getMigrationHistory } from './server/migrations';
 import {
@@ -233,7 +236,14 @@ async function bootstrap() {
         },
         trainer: { status: trainer.status, paused: trainer.paused },
         metaModel: { mode: meta.mode, liveLabelledSignals: meta.liveLabelledSignals },
-        aiModelProbe: { ok: probe.ok, activeModel: probe.activeModel, fallbackUsed: probe.fallbackUsed },
+        aiModelProbe: {
+          ok: probe.ok,
+          activeModel: probe.activeModel,
+          fallbackUsed: probe.fallbackUsed,
+          provider: probe.activeProvider || 'none',
+          openRouterConfigured: isOpenRouterConfigured(),
+          openRouterReady: aiBrain.getOpenRouterProbeStatus().ok,
+        },
         systemControl: { responseLevel: control.responseLevel, newEntriesBlocked: control.newEntriesBlocked },
       },
       timestamp: new Date().toISOString(),
@@ -1121,12 +1131,15 @@ async function bootstrap() {
       const tradingCfg = getSetting('trading', { feeBps: 5, slippageBps: 5 });
       const pendingOrders = db.prepare(`SELECT * FROM orders WHERE account_id = 'paper_primary' AND status = 'PENDING'`).all() as any[];
 
+      const allowFracOrder = Boolean(req.body?.allowFractional) || Math.abs(numQty - Math.trunc(numQty)) > 1e-8;
+
       // Mandatory Python Risk Engine Veto Check
       const riskCheck = await pythonEngine.call('risk_check', {
         order: {
           symbol: cleanSym,
           side: cleanSide,
           qty: numQty,
+          allowFractional: allowFracOrder,
           price: cleanType === 'LIMIT' && numLimit ? numLimit : marketPrice,
           stopLoss: numSl,
           takeProfit: numTp,
@@ -1162,6 +1175,7 @@ async function bootstrap() {
           side: cleanSide,
           orderType: cleanType,
           qty: finalQty,
+          allowFractional: allowFracOrder,
           limitPrice: limitPrice ? Number(limitPrice) : null,
           signalPrice: marketPrice,
         },
@@ -1173,6 +1187,7 @@ async function bootstrap() {
         config: {
           feeBps: Number(tradingCfg.feeBps ?? 5),
           slippageBps: Number(tradingCfg.slippageBps ?? 5),
+          allowFractional: allowFracOrder,
         },
       });
 
@@ -1283,35 +1298,55 @@ async function bootstrap() {
   });
 
   app.post('/api/bot/start', (_req, res) => {
-    res.json(botEngine.start());
+    try {
+      res.json(botEngine.start());
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to start automated bot' });
+    }
   });
 
   app.post('/api/bot/pause', (_req, res) => {
-    res.json(botEngine.pause());
+    try {
+      res.json(botEngine.pause());
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to pause automated bot' });
+    }
   });
 
   app.post('/api/bot/resume', (_req, res) => {
     try {
       res.json(botEngine.resume());
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      res.status(400).json({ error: err.message || 'Failed to resume automated bot' });
     }
   });
 
   app.post('/api/bot/stop', (_req, res) => {
-    res.json(botEngine.stop());
+    try {
+      res.json(botEngine.stop());
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to stop automated bot' });
+    }
   });
 
   app.post('/api/bot/scan-now', async (req, res) => {
     if (!checkRateLimit('bot_scan_now', 10, 60_000, req)) {
       return res.status(429).json({ error: 'Rate limit exceeded for manual bot cycles.' });
     }
-    await botEngine.runCycle();
-    res.json(botEngine.getState());
+    try {
+      await botEngine.runCycle();
+      res.json(botEngine.getState());
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Scan cycle failed' });
+    }
   });
 
   app.post('/api/bot/kill-switch', async (_req, res) => {
-    res.json(await botEngine.emergencyKillSwitch());
+    try {
+      res.json(await botEngine.emergencyKillSwitch());
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Emergency kill switch failed' });
+    }
   });
 
   // ---------------- TRADING STYLES, $2,000 BUDGET CAP & DAILY PROFIT SCORECARD ----------------
@@ -1521,7 +1556,17 @@ async function bootstrap() {
       createdAt: m.created_at,
     }));
     const { key, sourceVar } = resolveGeminiApiKey();
-    res.json({ messages, configured: Boolean(key), sourceVar });
+    const orResolved = resolveOpenRouterApiKey();
+    res.json({
+      messages,
+      configured: isAnyAiProviderConfigured(),
+      geminiConfigured: Boolean(key),
+      openRouterConfigured: isOpenRouterConfigured(),
+      openRouterSourceVar: orResolved.sourceVar,
+      activeProvider: aiBrain.getActiveProvider(),
+      openRouterProbe: aiBrain.getOpenRouterProbeStatus(),
+      sourceVar,
+    });
   });
 
   app.post('/api/ai/chat', async (req, res) => {
@@ -1933,7 +1978,8 @@ async function bootstrap() {
     const bot = botEngine.getState();
     const logs = db.prepare(`SELECT * FROM system_logs ORDER BY created_at DESC LIMIT 60`).all();
     const auditLogs = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 40`).all();
-    const aiConfigured = isGeminiConfigured();
+    const aiConfigured = isAnyAiProviderConfigured();
+    const geminiConfigured = isGeminiConfigured();
 
     const brainStatus = aiBrain.getStatus();
     const configuredModel = getConfiguredAiModel();
@@ -1946,11 +1992,19 @@ async function bootstrap() {
       brokers,
       aiProvider: {
         status: aiConfigured ? (brainStatus.probeStatus?.ok === false ? 'probe_failed' : 'configured') : 'not_configured',
+        activeProvider: brainStatus.activeProvider,
+        geminiConfigured,
+        openRouterConfigured: brainStatus.openRouterConfigured,
+        openRouterSourceVar: brainStatus.openRouterSourceVar,
+        openRouterModel: brainStatus.openRouterModel,
+        openRouterFallbackModels: brainStatus.openRouterFallbackModels,
+        openRouterProbe: brainStatus.openRouterProbe,
+        geminiRateLimitedUntil: brainStatus.geminiRateLimitedUntil,
         sourceVar: resolveGeminiApiKey().sourceVar,
-        model: aiBrain.getActiveModel(),
+        model: brainStatus.model,
         configuredModel,
         fallbackModels: getAiModelFallbackList(configuredModel),
-        modelLabel: AI_BRAIN_LABEL,
+        modelLabel: brainStatus.modelLabel || AI_BRAIN_LABEL,
         brainMode: brainStatus.mode,
         connected: brainStatus.connected,
         probeStatus: brainStatus.probeStatus,
@@ -2633,6 +2687,13 @@ async function bootstrap() {
       brokers,
       aiBrain: {
         configured: brainStatus.configured,
+        geminiConfigured: brainStatus.geminiConfigured,
+        openRouterConfigured: brainStatus.openRouterConfigured,
+        openRouterSourceVar: brainStatus.openRouterSourceVar,
+        openRouterModel: brainStatus.openRouterModel,
+        openRouterProbe: brainStatus.openRouterProbe,
+        activeProvider: brainStatus.activeProvider,
+        geminiRateLimitedUntil: brainStatus.geminiRateLimitedUntil,
         connected: brainStatus.connected,
         active: brainStatus.active,
         mode: brainStatus.mode,

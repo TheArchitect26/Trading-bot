@@ -87,11 +87,13 @@ def simulate_execution(order: Dict[str, Any], market: Dict[str, Any], config: Di
             }
 
     # Liquidity participation cap -> partial fill if order exceeds max bar participation
-    liq_cap_qty = max(1.0 if not is_crypto else 0.001, bar_volume * max_participation)
+    allow_fractional = bool(order.get("allowFractional") or cfg.get("allowFractional"))
+    fractional_enabled = is_crypto or allow_fractional
+    liq_cap_qty = max(0.001 if fractional_enabled else 1.0, bar_volume * max_participation)
     filled_qty = min(requested_qty, liq_cap_qty)
-    filled_qty = round(filled_qty, 4) if is_crypto else float(int(filled_qty))
+    filled_qty = round(filled_qty, 4) if fractional_enabled else float(int(filled_qty))
     if filled_qty <= 0:
-        filled_qty = round(requested_qty, 4) if is_crypto else float(int(requested_qty))
+        filled_qty = round(requested_qty, 4) if fractional_enabled else float(int(requested_qty))
 
     status = "PARTIAL" if filled_qty < requested_qty - 1e-6 else "FILLED"
 

@@ -86,6 +86,7 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
   // Flatten-all control
   const [flattenBusy, setFlattenBusy] = useState<boolean>(false);
   const [botBusy, setBotBusy] = useState<boolean>(false);
+  const [botMsg, setBotMsg] = useState<{ type: 'ok' | 'err' | 'info'; text: string } | null>(null);
 
   // Manual paper order ticket
   const [orderForm, setOrderForm] = useState({
@@ -137,6 +138,18 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
   useEffect(() => {
     load(false);
   }, [liveRefreshTick]);
+
+  // Fallback polling whenever the bot loop is active so status & trades stay live even if WS drops in an iframe
+  const botStatusValue = bot?.status;
+  useEffect(() => {
+    if (!botStatusValue || ['STOPPED', 'PAUSED', 'OFFLINE', 'ERROR'].includes(botStatusValue)) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void load(false);
+    }, 3500);
+    return () => window.clearInterval(id);
+  }, [botStatusValue]);
 
   useEffect(() => {
     if (prefillOrder) {
@@ -278,27 +291,55 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
   };
 
   const handleToggleLesson = async (id: string, nextActive: boolean) => {
-    await apiFetch(`/api/brain/learning/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ active: nextActive }),
-    });
-    await load(false);
+    try {
+      await apiFetch(`/api/brain/learning/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active: nextActive }),
+      });
+      await load(false);
+    } catch (err: any) {
+      setLearningMsg({ type: 'err', text: err.message || 'Failed to update lesson state.' });
+    }
   };
 
   const handleClearLessons = async () => {
-    const active = styleData?.config?.activeStyle;
-    await apiFetch(`/api/brain/learning${active ? `?style=${active}` : ''}`, { method: 'DELETE' });
-    setConfirmClearLessons(false);
-    setLearningMsg({ type: 'info', text: `Cleared learned lessons for ${active ? STYLE_META[active as TradingStyle].label : 'all styles'}.` });
-    await load(false);
+    try {
+      const active = styleData?.config?.activeStyle;
+      await apiFetch(`/api/brain/learning${active ? `?style=${active}` : ''}`, { method: 'DELETE' });
+      setConfirmClearLessons(false);
+      setLearningMsg({ type: 'info', text: `Cleared learned lessons for ${active ? STYLE_META[active as TradingStyle].label : 'all styles'}.` });
+      await load(false);
+    } catch (err: any) {
+      setLearningMsg({ type: 'err', text: err.message || 'Failed to clear learned lessons.' });
+    }
   };
 
   const handleBotCmd = async (endpoint: string) => {
     setBotBusy(true);
+    setBotMsg(null);
     try {
-      await apiFetch(`/api/bot/${endpoint}`, { method: 'POST' });
+      const res = await apiFetch(`/api/bot/${endpoint}`, { method: 'POST' });
+      if (res && typeof res === 'object' && 'status' in res) {
+        setBot(res);
+      }
       await load(false);
       onBotAction();
+
+      if (endpoint === 'start' || endpoint === 'resume') {
+        setBotMsg({ type: 'ok', text: 'Automated bot started — running first market scan and trade check.' });
+        window.setTimeout(() => { void load(false); }, 2200);
+        window.setTimeout(() => { void load(false); }, 5500);
+      } else if (endpoint === 'scan-now') {
+        setBotMsg({ type: 'info', text: 'Manual scan & execution cycle completed.' });
+      } else if (endpoint === 'pause') {
+        setBotMsg({ type: 'info', text: 'Bot paused — open stops remain protected.' });
+      } else if (endpoint === 'stop') {
+        setBotMsg({ type: 'info', text: 'Bot stopped cleanly.' });
+      } else if (endpoint === 'kill-switch') {
+        setBotMsg({ type: 'err', text: 'Emergency Kill Switch activated — pending orders cancelled.' });
+      }
+    } catch (err: any) {
+      setBotMsg({ type: 'err', text: err.message || `Bot command (${endpoint}) failed` });
     } finally {
       setBotBusy(false);
     }
@@ -928,10 +969,38 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+          {botMsg && (
+            <div
+              className={cn(
+                'rounded-lg border px-3 py-2 text-xs',
+                botMsg.type === 'ok'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                  : botMsg.type === 'err'
+                  ? 'border-red-500/30 bg-red-500/10 text-red-500'
+                  : 'border-sky-500/30 bg-sky-500/10 text-sky-400'
+              )}
+            >
+              {botMsg.text}
+            </div>
+          )}
+
+          {(bot.lastCycleError || bot.systemControl?.newEntriesBlocked || bot.systemControl?.responseLevel === 'HARD_STOP') && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-400">
+              <strong>{bot.lastCycleError ? 'Last Cycle Error:' : `Entry Lock (${bot.systemControl?.responseLevel}):`}</strong>{' '}
+              {bot.lastCycleError || bot.systemControl?.blockReason || 'New entries are temporarily paused by risk governance.'}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs">
             <div>
               <span className="text-slate-500">Active Mode</span>
               <div className="mt-0.5 font-medium text-slate-900 dark:text-white">{bot.activeStyleLabel || STYLE_META[activeStyle].label}</div>
+            </div>
+            <div>
+              <span className="text-slate-500">Data Feed</span>
+              <div className={cn('mt-0.5 font-mono font-semibold', bot.marketFeedMode === 'live_api' ? 'text-emerald-500' : 'text-amber-500')}>
+                {bot.marketFeedMode === 'live_api' ? 'LIVE MARKET' : 'DEMO SIM'}
+              </div>
             </div>
             <div>
               <span className="text-slate-500">Last Scan</span>
@@ -952,6 +1021,25 @@ export const PaperTradingPage: React.FC<PaperTradingPageProps> = ({
               </div>
             </div>
           </div>
+
+          {bot.lastRunDiagnostics && (
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-900/40 px-3 py-2 text-[11px] font-mono text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>Scanned: <strong>{bot.lastRunDiagnostics.scannedCount}</strong></span>
+                <span>Candidates: <strong>{bot.lastRunDiagnostics.candidatesTotal}</strong></span>
+                <span className="text-emerald-500">Entries: <strong>{bot.lastRunDiagnostics.entriesPlaced}</strong></span>
+                <span>Exits: <strong>{bot.lastRunDiagnostics.exitsPlaced}</strong></span>
+                {bot.lastRunDiagnostics.vetoedRisk > 0 && <span className="text-amber-500">Risk Vetoes: {bot.lastRunDiagnostics.vetoedRisk}</span>}
+                {bot.lastRunDiagnostics.vetoedAi > 0 && <span className="text-amber-500">AI Vetoes: {bot.lastRunDiagnostics.vetoedAi}</span>}
+                {bot.lastRunDiagnostics.vetoedRegime > 0 && <span className="text-amber-500">Regime Skips: {bot.lastRunDiagnostics.vetoedRegime}</span>}
+                {bot.lastRunDiagnostics.skippedBudget > 0 && <span className="text-sky-400">Budget Full: {bot.lastRunDiagnostics.skippedBudget}</span>}
+                {bot.lastRunDiagnostics.rejectedExec > 0 && <span className="text-red-400">Exec Rejected: {bot.lastRunDiagnostics.rejectedExec}</span>}
+              </div>
+              {bot.lastRunDiagnostics.topReason && (
+                <span className="text-amber-400 font-sans">Hold reason: {bot.lastRunDiagnostics.topReason}</span>
+              )}
+            </div>
+          )}
 
           {/* Open Positions Strip with Live Hold Timer & Trailing Stop */}
           {positions.length > 0 && (

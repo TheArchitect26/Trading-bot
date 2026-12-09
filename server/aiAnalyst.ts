@@ -1,11 +1,17 @@
-import { FunctionDeclaration, GoogleGenAI, Type } from '@google/genai';
+import { FunctionDeclaration, Type } from '@google/genai';
 import { randomUUID } from 'crypto';
-import { addAuditLog, db, getPaperAccountSummary, getSetting } from './db';
+import { addAuditLog, addSystemLog, db, getPaperAccountSummary, getSetting } from './db';
 import { marketData } from './providers/marketData';
 import { botEngine } from './botEngine';
 import { pythonEngine } from './pythonBridge';
 import { checkUpcomingCatalysts } from './researchService';
-import { aiBrain, getGeminiApiKey, isGeminiConfigured } from './aiBrain';
+import {
+  aiBrain,
+  extractJsonText,
+  isAnyAiProviderConfigured,
+  type OpenRouterMessage,
+  type OpenRouterToolDef,
+} from './aiBrain';
 import { getBotStyleConfig, getDailyBudgetPerformance } from './tradingStyles';
 import { getMetaStatus } from './metaLabeling';
 
@@ -29,17 +35,44 @@ export interface StructuredResearchReport {
   createdAt: string;
 }
 
-function getClient(): GoogleGenAI | null {
-  const key = getGeminiApiKey();
-  if (!key) return null;
-  return new GoogleGenAI({
-    apiKey: key,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
+function convertSchemaToJsonSchema(schema: any): Record<string, any> {
+  if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
+  const typeMap: Record<string, string> = {
+    [Type.OBJECT]: 'object',
+    [Type.STRING]: 'string',
+    [Type.INTEGER]: 'integer',
+    [Type.NUMBER]: 'number',
+    [Type.BOOLEAN]: 'boolean',
+    [Type.ARRAY]: 'array',
+  };
+  const rawType = String(schema.type || 'OBJECT');
+  const out: Record<string, any> = {
+    type: typeMap[rawType] || rawType.toLowerCase(),
+  };
+  if (schema.description) out.description = schema.description;
+  if (schema.properties && typeof schema.properties === 'object') {
+    const props: Record<string, any> = {};
+    for (const [k, v] of Object.entries(schema.properties)) {
+      props[k] = convertSchemaToJsonSchema(v);
+    }
+    out.properties = props;
+  } else if (out.type === 'object') {
+    out.properties = {};
+  }
+  if (schema.items) out.items = convertSchemaToJsonSchema(schema.items);
+  if (Array.isArray(schema.required)) out.required = schema.required;
+  return out;
+}
+
+function getOpenRouterToolDefs(): OpenRouterToolDef[] {
+  return TOOL_DECLARATIONS.map((td) => ({
+    type: 'function',
+    function: {
+      name: td.name || '',
+      description: td.description || '',
+      parameters: convertSchemaToJsonSchema(td.parameters),
     },
-  });
+  }));
 }
 
 // Strict read-only research tools — NEVER execute trades or mutate risk limits.
@@ -243,84 +276,174 @@ STRICT EPISTEMIC & GOVERNANCE RULES:
    - ACTION STATUS (Always state clearly that no autonomous action was taken and deterministic risk engine holds final authority.)`;
 
 export async function askAiAnalyst(prompt: string, conversationId = 'default', role: AIResearchRole = 'MARKET ANALYST') {
-  const ai = getClient();
   const userMsgId = randomUUID();
   const now = new Date().toISOString();
 
   db.prepare(`INSERT INTO ai_messages (id, conversation_id, role, content, created_at) VALUES (?, ?, 'user', ?, ?)`)
     .run(userMsgId, conversationId, `[${role}] ${prompt}`, now);
 
-  if (!ai) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets. Use the Structured Research generator below for deterministic tool-backed reports, or set GEMINI_API_KEY in Secrets.');
+  if (!aiBrain.canUseAnyAi()) {
+    throw new Error(
+      'Neither GEMINI_API_KEY nor OPENROUTER_API_KEY is configured in environment secrets. Use the Structured Research generator below for deterministic tool-backed reports, or set GEMINI_API_KEY / OPENROUTER_API_KEY in Secrets.'
+    );
   }
 
-  const model = aiBrain.getActiveModel();
-
+  const ai = aiBrain.getGeminiClient();
   const historyRows = db
     .prepare(`SELECT role, content FROM ai_messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 8`)
     .all(conversationId) as Array<{ role: string; content: string }>;
   const chronological = historyRows.reverse();
 
-  const contents: any[] = chronological.map((m) => ({
-    role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
-  }));
-
-  const toolsUsed: string[] = [];
   const roleSys = `${RESEARCH_SYSTEM_INSTRUCTION}\n\nACTIVE RESEARCH ROLE: ${role} — ${ROLE_INSTRUCTIONS[role]}`;
-  let response = await ai.models.generateContent({
-    model,
-    contents,
-    config: {
-      systemInstruction: roleSys,
-      tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-    },
-  });
+  let replyText = '';
+  let modelUsed = aiBrain.getActiveModel();
+  let providerUsed: 'gemini' | 'openrouter' = 'gemini';
+  const toolsUsed: string[] = [];
+  let geminiErr: any = null;
 
-  for (let step = 0; step < 3; step++) {
-    const fCalls = response.functionCalls;
-    if (!fCalls || fCalls.length === 0) break;
+  if (ai && !aiBrain.isGeminiInCooldown()) {
+    try {
+      const geminiModel = aiBrain.getActiveModel();
+      const contents: any[] = chronological.map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      }));
 
-    const modelContent = response.candidates?.[0]?.content;
-    if (modelContent) contents.push(modelContent);
-
-    const responseParts: any[] = [];
-    for (const fc of fCalls) {
-      const fnName = fc.name || '';
-      toolsUsed.push(fnName);
-      const toolOutput = await executeReadOnlyResearchTool(fnName, (fc.args as Record<string, any>) || {});
-      responseParts.push({
-        functionResponse: {
-          id: fc.id,
-          name: fnName,
-          response: { result: toolOutput },
+      let response = await ai.models.generateContent({
+        model: geminiModel,
+        contents,
+        config: {
+          systemInstruction: roleSys,
+          tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
         },
+      });
+
+      for (let step = 0; step < 3; step++) {
+        const fCalls = response.functionCalls;
+        if (!fCalls || fCalls.length === 0) break;
+
+        const modelContent = response.candidates?.[0]?.content;
+        if (modelContent) contents.push(modelContent);
+
+        const responseParts: any[] = [];
+        for (const fc of fCalls) {
+          const fnName = fc.name || '';
+          toolsUsed.push(fnName);
+          const toolOutput = await executeReadOnlyResearchTool(fnName, (fc.args as Record<string, any>) || {});
+          responseParts.push({
+            functionResponse: {
+              id: fc.id,
+              name: fnName,
+              response: { result: toolOutput },
+            },
+          });
+        }
+
+        contents.push({ role: 'user', parts: responseParts });
+        response = await ai.models.generateContent({
+          model: geminiModel,
+          contents,
+          config: {
+            systemInstruction: roleSys,
+            tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
+          },
+        });
+      }
+
+      replyText = response.text || 'Unable to generate analysis response.';
+      modelUsed = geminiModel;
+      providerUsed = 'gemini';
+    } catch (err: any) {
+      geminiErr = err;
+      aiBrain.markGeminiRateLimitedIfQuota(err);
+      if (!aiBrain.isOpenRouterAvailable()) {
+        throw err;
+      }
+      addSystemLog(
+        'WARN',
+        'AIAnalyst',
+        'Gemini chat failed — failing over to OpenRouter',
+        err?.message || String(err)
+      );
+    }
+  } else if (!aiBrain.isOpenRouterAvailable()) {
+    throw new Error('Gemini is in cooldown and OpenRouter fallback is not available.');
+  }
+
+  if (!replyText && aiBrain.isOpenRouterAvailable()) {
+    const orTools = getOpenRouterToolDefs();
+    const orMessages: OpenRouterMessage[] = [
+      { role: 'system', content: roleSys },
+      ...chronological.map((m) => ({
+        role: (m.role === 'assistant' ? 'assistant' : 'user') as 'assistant' | 'user',
+        content: m.content,
+      })),
+    ];
+
+    let orRes = await aiBrain.callOpenRouterChat({
+      messages: orMessages,
+      tools: orTools,
+      timeoutMs: 15_000,
+    });
+
+    for (let step = 0; step < 3; step++) {
+      if (!orRes.toolCalls || orRes.toolCalls.length === 0) break;
+
+      orMessages.push({
+        role: 'assistant',
+        content: orRes.text || null,
+        tool_calls: orRes.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: 'function',
+          function: { name: tc.name, arguments: tc.arguments },
+        })),
+      });
+
+      for (const tc of orRes.toolCalls) {
+        let parsedArgs: Record<string, any> = {};
+        try {
+          parsedArgs = tc.arguments ? JSON.parse(tc.arguments) : {};
+        } catch {
+          parsedArgs = {};
+        }
+        toolsUsed.push(tc.name);
+        const toolOutput = await executeReadOnlyResearchTool(tc.name, parsedArgs);
+        orMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          name: tc.name,
+          content: JSON.stringify({ result: toolOutput }),
+        });
+      }
+
+      orRes = await aiBrain.callOpenRouterChat({
+        messages: orMessages,
+        tools: orTools,
+        timeoutMs: 15_000,
       });
     }
 
-    contents.push({ role: 'user', parts: responseParts });
-    response = await ai.models.generateContent({
-      model,
-      contents,
-      config: {
-        systemInstruction: roleSys,
-        tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-      },
-    });
+    replyText = orRes.text || 'Unable to generate analysis response.';
+    modelUsed = `openrouter:${orRes.modelUsed}`;
+    providerUsed = 'openrouter';
+    if (geminiErr) {
+      addSystemLog('INFO', 'AIAnalyst', `AI Analyst answered via ${modelUsed}`, 'Fallback succeeded');
+    }
   }
 
-  const replyText = response.text || 'Unable to generate analysis response.';
   const assistantMsgId = randomUUID();
+  const dedupedTools = [...new Set(toolsUsed)];
   db.prepare(`INSERT INTO ai_messages (id, conversation_id, role, content, tools_used_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)`)
-    .run(assistantMsgId, conversationId, replyText, JSON.stringify([...new Set(toolsUsed)]), new Date().toISOString());
+    .run(assistantMsgId, conversationId, replyText, JSON.stringify(dedupedTools), new Date().toISOString());
 
   return {
     id: assistantMsgId,
     role: 'assistant',
     researchRole: role,
     content: replyText,
-    toolsUsed: [...new Set(toolsUsed)],
-    model,
+    toolsUsed: dedupedTools,
+    model: modelUsed,
+    provider: providerUsed,
     createdAt: new Date().toISOString(),
   };
 }
@@ -329,7 +452,6 @@ export async function generateStructuredResearchReport(
   role: AIResearchRole,
   prompt: string
 ): Promise<StructuredResearchReport> {
-  const ai = getClient();
   const id = randomUUID();
   const now = new Date().toISOString();
 
@@ -352,12 +474,10 @@ export async function generateStructuredResearchReport(
   let sections: StructuredResearchReport['sections'];
   let modelUsed = 'deterministic-tool-synthesis';
 
-  if (ai) {
+  if (aiBrain.canUseAnyAi()) {
     try {
-      const activeModel = aiBrain.getActiveModel();
-      const response = await ai.models.generateContent({
-        model: activeModel,
-        contents: `Role: ${role} (${ROLE_INSTRUCTIONS[role]})\nResearch Prompt: ${prompt}\n\nVerified Read-Only System Telemetry JSON:\n${JSON.stringify({
+      const genRes = await aiBrain.generateWithFallback({
+        contents: `Role: ${role} (${ROLE_INSTRUCTIONS[role]})\nResearch Prompt: ${prompt}\n\nReturn JSON with exact keys {"observedData": string, "interpretation": string, "counterargument": string, "riskFactors": string, "scenarios": string, "confidence": string, "actionStatus": string}.\n\nVerified Read-Only System Telemetry JSON:\n${JSON.stringify({
           portfolio: { totalEquity: port.totalEquity, cashBalance: port.cashBalance, drawdownPct: port.drawdownPct, openPositions: (port.positions || []).length, dataMode: port.dataMode },
           regimes: (regVal.regimes || []).slice(0, 4),
           validations: regVal.validations || [],
@@ -367,28 +487,28 @@ export async function generateStructuredResearchReport(
           openRiskEvents: (riskBot.riskEvents || []).slice(0, 5),
           catalysts: (catHyp.events || []).slice(0, 4),
         })}`,
-        config: {
-          systemInstruction: RESEARCH_SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              observedData: { type: Type.STRING },
-              interpretation: { type: Type.STRING },
-              counterargument: { type: Type.STRING },
-              riskFactors: { type: Type.STRING },
-              scenarios: { type: Type.STRING },
-              confidence: { type: Type.STRING },
-              actionStatus: { type: Type.STRING },
-            },
-            required: ['observedData', 'interpretation', 'counterargument', 'riskFactors', 'scenarios', 'confidence', 'actionStatus'],
+        systemInstruction: RESEARCH_SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        jsonMode: true,
+        timeoutMs: 15_000,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            observedData: { type: Type.STRING },
+            interpretation: { type: Type.STRING },
+            counterargument: { type: Type.STRING },
+            riskFactors: { type: Type.STRING },
+            scenarios: { type: Type.STRING },
+            confidence: { type: Type.STRING },
+            actionStatus: { type: Type.STRING },
           },
+          required: ['observedData', 'interpretation', 'counterargument', 'riskFactors', 'scenarios', 'confidence', 'actionStatus'],
         },
       });
-      const parsed = JSON.parse((response.text || '{}').trim());
+      const parsed = JSON.parse(extractJsonText(genRes.text || '{}') || '{}');
       if (parsed.observedData && parsed.interpretation && parsed.actionStatus) {
         sections = parsed;
-        modelUsed = activeModel;
+        modelUsed = genRes.model;
       } else {
         throw new Error('Incomplete schema output');
       }
@@ -426,15 +546,14 @@ function buildDeterministicFallbackSections(
     counterargument: 'Simulated market paths and limited live paper trade history reduce statistical confidence; historical regime relationships can break abruptly during macro surprises.',
     riskFactors: `Active risk constraints enforce ${riskBot.riskConfig?.maxDailyLossPct ?? 2}% daily loss cap, ${riskBot.riskConfig?.maxPortfolioDrawdownPct ?? 5}% max drawdown, and ${(catHyp.events || []).filter((e: any) => e.impact_level === 'HIGH').length} upcoming HIGH-impact reference catalysts.`,
     scenarios: 'Bull/Base Scenario: Regime persists with controlled volatility allowing validated strategies normal sizing. Bear/Stress Scenario: Correlation spikes above 0.80 or high-impact catalyst gap triggers deterministic Risk Engine caps.',
-    confidence: `Medium-Low (Deterministic telemetry summary; GEMINI_API_KEY ${isGeminiConfigured() ? 'fallback' : 'not configured'}).`,
+    confidence: `Medium-Low (Deterministic telemetry summary; AI providers ${isAnyAiProviderConfigured() ? 'in fallback' : 'not configured'}).`,
     actionStatus: 'READ-ONLY ADVISORY ONLY — No trades executed, no orders modified, and no deterministic risk limits altered.',
   };
 }
 
 export async function summarizeNewsWithAI(articleIds?: unknown) {
-  const ai = getClient();
-  if (!ai) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+  if (!aiBrain.canUseAnyAi()) {
+    throw new Error('GEMINI_API_KEY / OPENROUTER_API_KEY is not configured in environment secrets.');
   }
   const cleanIds = Array.isArray(articleIds)
     ? articleIds
@@ -456,28 +575,34 @@ export async function summarizeNewsWithAI(articleIds?: unknown) {
     symbols: JSON.parse(r.symbols_json || '[]'),
   }));
 
-  const response = await ai.models.generateContent({
-    model: aiBrain.getActiveModel(),
-    contents: `Analyze these financial news items. For each item, provide a concise factual summary (1-2 sentences), classify sentiment strictly as Bullish, Bearish, or Neutral, and list relevant tickers. Clearly keep factual summary distinct from sentiment interpretation. Input JSON:\n${JSON.stringify(promptPayload)}`,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            id: { type: Type.STRING },
-            aiSummary: { type: Type.STRING },
-            sentiment: { type: Type.STRING },
-            relevantAssets: { type: Type.ARRAY, items: { type: Type.STRING } },
-          },
-          required: ['id', 'aiSummary', 'sentiment'],
+  const genRes = await aiBrain.generateWithFallback({
+    contents: `Analyze these financial news items. For each item, provide a concise factual summary (1-2 sentences), classify sentiment strictly as Bullish, Bearish, or Neutral, and list relevant tickers. Clearly keep factual summary distinct from sentiment interpretation. Respond ONLY with a valid JSON array of objects containing keys "id", "aiSummary", "sentiment", and "relevantAssets". Input JSON:\n${JSON.stringify(promptPayload)}`,
+    responseMimeType: 'application/json',
+    jsonMode: false,
+    timeoutMs: 15_000,
+    responseSchema: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING },
+          aiSummary: { type: Type.STRING },
+          sentiment: { type: Type.STRING },
+          relevantAssets: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
+        required: ['id', 'aiSummary', 'sentiment'],
       },
     },
   });
 
-  const parsed = JSON.parse((response.text || '[]').trim());
+  const rawParsed = JSON.parse(extractJsonText(genRes.text || '[]') || '[]');
+  const parsed = Array.isArray(rawParsed)
+    ? rawParsed
+    : Array.isArray(rawParsed?.items)
+    ? rawParsed.items
+    : Array.isArray(rawParsed?.articles)
+    ? rawParsed.articles
+    : [];
   const upd = db.prepare(`UPDATE news_articles SET ai_summary = ?, sentiment = ? WHERE id = ?`);
   for (const item of parsed) {
     const cleanSent = ['Bullish', 'Bearish', 'Neutral'].includes(item.sentiment) ? item.sentiment : 'Neutral';

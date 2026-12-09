@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { db, decryptSecret, addSystemLog } from '../db';
 import { pythonEngine } from '../pythonBridge';
-import { recordRiskEventV2, setSystemResponseState } from '../recovery';
+import { getSystemControlState, recordRiskEventV2, setSystemResponseState } from '../recovery';
 import { normalizeSymbol, sanitizeExternalHref, validateMassiveRestUrl, validateMassiveWsUrl } from '../security';
 
 export interface Bar {
@@ -312,6 +312,25 @@ class MarketDataService {
     return out;
   }
 
+  private getPersistedFetchedAtMs(symbol: string, timeframe = '1D'): number {
+    const cleanSym = normalizeSymbol(symbol);
+    if (!cleanSym) return 0;
+    try {
+      const row = db
+        .prepare(
+          `SELECT MAX(fetched_at) as lastFetch
+           FROM market_bars
+           WHERE symbol = ? AND timeframe = ? AND is_simulated = 0 AND source != 'demo_sim'`
+        )
+        .get(cleanSym, timeframe) as { lastFetch: string | null } | undefined;
+      if (!row?.lastFetch) return 0;
+      const parsed = Date.parse(row.lastFetch);
+      return Number.isFinite(parsed) ? parsed : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   /**
    * Prioritises symbol queue: 1) Open positions, 2) Watchlist symbols, 3) Scanner universe.
    */
@@ -486,6 +505,37 @@ class MarketDataService {
         blockReason: detailMsg,
         actor: 'data_integrity',
       });
+    } else if (!isSimulated) {
+      try {
+        const ctrl = getSystemControlState();
+        if (
+          ctrl.newEntriesBlocked &&
+          ctrl.responseLevel === 'RESTRICTED' &&
+          (ctrl.blockReason.includes('data check returned') ||
+            ctrl.blockReason.includes('DATA_STALE') ||
+            ctrl.blockReason.includes('DATA_MISMATCH'))
+        ) {
+          setSystemResponseState({
+            responseLevel: 'NORMAL',
+            newEntriesBlocked: false,
+            blockReason: '',
+            actor: 'data_integrity_recovery',
+          });
+          db.prepare(
+            `UPDATE risk_events
+             SET resolution_state = 'RESOLVED', resolved_at = ?
+             WHERE category IN ('DATA_STALE', 'DATA_MISMATCH') AND COALESCE(resolution_state, 'OPEN') = 'OPEN'`
+          ).run(new Date().toISOString());
+          addSystemLog(
+            'INFO',
+            'MassiveDataProvider',
+            `Live feed integrity restored via ${symbol}`,
+            'Cleared temporary DATA_INTEGRITY_GATE restriction after valid live OHLCV verification.'
+          );
+        }
+      } catch {
+        // Non-blocking in isolated DB tests
+      }
     }
 
     return validation;
@@ -512,7 +562,8 @@ class MarketDataService {
 
     // 2. Check persisted SQLite bars + per-symbol minimum refresh interval
     const persisted = this.getPersistedBars(cleanInput, timeframe, 500);
-    const lastRefreshAt = this.lastRefreshByKey.get(cacheKey) || 0;
+    const lastRefreshAt = this.lastRefreshByKey.get(cacheKey) || this.getPersistedFetchedAtMs(cleanInput, timeframe);
+    if (lastRefreshAt > 0) this.lastRefreshByKey.set(cacheKey, lastRefreshAt);
     if (persisted.length >= Math.min(normDays, 180) && now - lastRefreshAt < minRefreshMs) {
       this.cacheHits++;
       this.cache.set(cacheKey, {
@@ -705,7 +756,8 @@ class MarketDataService {
       }
 
       const persisted = this.getPersistedBars(sym, timeframe, 500);
-      const lastRefreshAt = this.lastRefreshByKey.get(cacheKey) || 0;
+      const lastRefreshAt = this.lastRefreshByKey.get(cacheKey) || this.getPersistedFetchedAtMs(sym, timeframe);
+      if (lastRefreshAt > 0) this.lastRefreshByKey.set(cacheKey, lastRefreshAt);
       if (persisted.length >= Math.min(days, 250) && now - lastRefreshAt < minRefreshMs) {
         this.cacheHits++;
         out[sym] = persisted;
@@ -805,10 +857,13 @@ class MarketDataService {
     }
   }
 
-  public async scanMarket(filters: Record<string, any> = {}) {
+  public async scanMarketWithBars(
+    filters: Record<string, any> = {},
+    extraSymbols: string[] = []
+  ): Promise<{ scanResult: any; externalBars?: Record<string, Bar[]> }> {
     let externalBars: Record<string, Bar[]> | undefined;
     if (this.isLiveEnabled()) {
-      const targets = this.getActiveScanUniverse();
+      const targets = Array.from(new Set([...extraSymbols, ...this.getActiveScanUniverse()]));
       const searchSym = normalizeSymbol(filters?.search);
       if (searchSym && !targets.includes(searchSym)) {
         targets.unshift(searchSym);
@@ -825,6 +880,11 @@ class MarketDataService {
       tickOffset: this.tickCounter * 0.35,
     });
     this.lastUpdate = new Date().toISOString();
+    return { scanResult, externalBars };
+  }
+
+  public async scanMarket(filters: Record<string, any> = {}) {
+    const { scanResult } = await this.scanMarketWithBars(filters);
     return scanResult;
   }
 

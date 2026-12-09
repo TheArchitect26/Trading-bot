@@ -15,13 +15,15 @@ import { recordRiskEventV2 } from './recovery';
 
 export const DEFAULT_AI_MODEL = 'gemini-4-hydrogen';
 export const DEFAULT_AI_MODEL_FALLBACKS = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
+export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+export const DEFAULT_OPENROUTER_FALLBACKS = ['openai/gpt-4o-mini', 'openrouter/auto'];
 export const AI_BRAIN_LABEL = 'Gemini 4 Flash';
 export const MIN_LESSON_EVIDENCE_TRADES = 15;
 export const LESSON_TTL_DAYS = 21;
 
 function isValidAiModelId(raw: string): boolean {
   const s = raw.trim();
-  if (!s || s.length > 64) return false;
+  if (!s || s.length > 80) return false;
   if (/^(sk-|AIza|gsk_|pk_|rk_|ghp_|xox|bearer)/i.test(s)) return false;
   return /^[a-zA-Z0-9._:/-]+$/.test(s);
 }
@@ -49,6 +51,29 @@ export function getAiModelFallbackList(primaryModel = getConfiguredAiModel()): s
   return deduped;
 }
 
+export function getConfiguredOpenRouterModel(): string {
+  const candidate = (process.env.OPENROUTER_MODEL || '').trim();
+  if (candidate && isValidAiModelId(candidate)) {
+    return candidate;
+  }
+  return DEFAULT_OPENROUTER_MODEL;
+}
+
+export function getOpenRouterFallbackModels(primaryModel = getConfiguredOpenRouterModel()): string[] {
+  const raw = (process.env.OPENROUTER_MODEL_FALLBACKS || '').trim();
+  const list = raw
+    ? raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => isValidAiModelId(s))
+    : DEFAULT_OPENROUTER_FALLBACKS;
+  const deduped: string[] = [];
+  for (const m of list) {
+    if (m !== primaryModel && !deduped.includes(m)) deduped.push(m);
+  }
+  return deduped;
+}
+
 export const AI_BRAIN_MODEL = getConfiguredAiModel();
 
 export type AiUnavailableAction = 'REDUCE_50' | 'SKIP';
@@ -69,8 +94,20 @@ export interface AiStartupProbeStatus {
   ok: boolean;
   configuredModel: string;
   activeModel: string;
+  activeProvider?: 'gemini' | 'openrouter' | 'none';
   fallbackUsed: boolean;
   attemptedModels: string[];
+  warning: string | null;
+  checkedAt: string | null;
+}
+
+export interface OpenRouterProbeStatus {
+  checked: boolean;
+  ok: boolean;
+  configured: boolean;
+  sourceVar: string | null;
+  activeModel: string;
+  latencyMs: number | null;
   warning: string | null;
   checkedAt: string | null;
 }
@@ -132,33 +169,83 @@ export interface LearningCycleResult {
 type BrainBroadcastFn = (event: string, payload: any) => void;
 
 const GEMINI_ENV_ALIASES = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY', 'GEMINI_KEY'];
-const PLACEHOLDER_KEYS = new Set(['MY_GEMINI_API_KEY', 'YOUR_GEMINI_API_KEY', 'REPLACE_ME', 'CHANGEME']);
+const OPENROUTER_ENV_ALIASES = [
+  'OPENROUTER_API_KEY',
+  'OPEN_ROUTER_API_KEY',
+  'OPENROUTER_KEY',
+  'OPENROUTE_API_KEY',
+  'OPEN_ROUTE_API_KEY',
+  'OPENROUTE_KEY',
+  'AI_FALLBACK_API_KEY',
+];
+const PLACEHOLDER_KEYS = new Set([
+  'MY_GEMINI_API_KEY',
+  'YOUR_GEMINI_API_KEY',
+  'MY_OPENROUTER_API_KEY',
+  'YOUR_OPENROUTER_API_KEY',
+  'REPLACE_ME',
+  'CHANGEME',
+]);
 const VALID_CATEGORIES = new Set(['ENTRY', 'EXIT', 'RISK', 'SYMBOL', 'REGIME']);
 
 function cleanSecret(val?: string | null): string {
   if (!val) return '';
   let cleaned = val.trim().replace(/^["']|["']$/g, '').trim();
-  // Strip accidental "GEMINI_API_KEY=" / "GOOGLE_API_KEY=" prefix if pasted into a host value field
-  cleaned = cleaned.replace(/^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_API_KEY)\s*=\s*/i, '').trim();
+  // Strip accidental "VAR=" prefix if pasted into a host value field
+  cleaned = cleaned
+    .replace(
+      /^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_API_KEY|OPENROUTER_API_KEY|OPEN_ROUTER_API_KEY|OPENROUTE_API_KEY|OPEN_ROUTE_API_KEY|AI_FALLBACK_API_KEY)\s*=\s*/i,
+      ''
+    )
+    .trim();
   cleaned = cleaned.replace(/^["']|["']$/g, '').trim();
   return cleaned;
+}
+
+function isOpenRouterToken(val: string): boolean {
+  return /^sk-or-(?:v1-)?/i.test(val.trim());
 }
 
 export function resolveGeminiApiKey(): { key: string; sourceVar: string | null } {
   for (const name of GEMINI_ENV_ALIASES) {
     const candidate = cleanSecret(process.env[name]);
+    if (candidate && !PLACEHOLDER_KEYS.has(candidate.toUpperCase()) && !isOpenRouterToken(candidate)) {
+      return { key: candidate, sourceVar: name };
+    }
+  }
+  const aliasSet = new Set(GEMINI_ENV_ALIASES);
+  for (const envName of Object.keys(process.env)) {
+    const normalized = envName.trim().toUpperCase();
+    if (!aliasSet.has(normalized)) continue;
+    const candidate = cleanSecret(process.env[envName]);
+    if (candidate && !PLACEHOLDER_KEYS.has(candidate.toUpperCase()) && !isOpenRouterToken(candidate)) {
+      return { key: candidate, sourceVar: normalized };
+    }
+  }
+  return { key: '', sourceVar: null };
+}
+
+export function resolveOpenRouterApiKey(): { key: string; sourceVar: string | null } {
+  for (const name of OPENROUTER_ENV_ALIASES) {
+    const candidate = cleanSecret(process.env[name]);
     if (candidate && !PLACEHOLDER_KEYS.has(candidate.toUpperCase())) {
       return { key: candidate, sourceVar: name };
     }
   }
-  // Fallback for accidental leading/trailing whitespace or lowercase variable names in host panels
-  const aliasSet = new Set(GEMINI_ENV_ALIASES);
+  const aliasSet = new Set(OPENROUTER_ENV_ALIASES);
   for (const envName of Object.keys(process.env)) {
     const normalized = envName.trim().toUpperCase();
     if (!aliasSet.has(normalized)) continue;
     const candidate = cleanSecret(process.env[envName]);
     if (candidate && !PLACEHOLDER_KEYS.has(candidate.toUpperCase())) {
       return { key: candidate, sourceVar: normalized };
+    }
+  }
+  // Also auto-detect an OpenRouter token (`sk-or-...`) if placed in any AI/Gemini/OpenRouter env var
+  for (const envName of Object.keys(process.env)) {
+    const candidate = cleanSecret(process.env[envName]);
+    if (candidate && isOpenRouterToken(candidate)) {
+      return { key: candidate, sourceVar: envName.trim() };
     }
   }
   return { key: '', sourceVar: null };
@@ -171,6 +258,89 @@ export function getGeminiApiKey(): string {
 export function isGeminiConfigured(): boolean {
   return Boolean(resolveGeminiApiKey().key);
 }
+
+export function getOpenRouterApiKey(): string {
+  return resolveOpenRouterApiKey().key;
+}
+
+export function isOpenRouterConfigured(): boolean {
+  return Boolean(resolveOpenRouterApiKey().key);
+}
+
+export function isAnyAiProviderConfigured(): boolean {
+  return isGeminiConfigured() || isOpenRouterConfigured();
+}
+
+export function isQuotaOrRateLimitError(err: any): boolean {
+  const status = Number(err?.status ?? err?.statusCode ?? err?.code ?? 0);
+  if (status === 429) return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('ratelimit') ||
+    msg.includes('quota') ||
+    msg.includes('too many requests') ||
+    msg.includes('limit reached') ||
+    msg.includes('daily limit')
+  );
+}
+
+export function extractJsonText(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  const firstObj = trimmed.indexOf('{');
+  const firstArr = trimmed.indexOf('[');
+  const start =
+    firstObj === -1 ? firstArr : firstArr === -1 ? firstObj : Math.min(firstObj, firstArr);
+  if (start > 0) {
+    const endObj = trimmed.lastIndexOf('}');
+    const endArr = trimmed.lastIndexOf(']');
+    const end = Math.max(endObj, endArr);
+    if (end > start) return trimmed.slice(start, end + 1);
+  }
+  return trimmed;
+}
+
+export interface OpenRouterMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content?: string | null;
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
+  name?: string;
+}
+
+export interface OpenRouterToolDef {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, any>;
+  };
+}
+
+export interface OpenRouterCallOptions {
+  model?: string;
+  messages: OpenRouterMessage[];
+  jsonMode?: boolean;
+  tools?: OpenRouterToolDef[];
+  maxTokens?: number;
+  timeoutMs?: number;
+}
+
+export interface OpenRouterCallResult {
+  text: string;
+  toolCalls: Array<{ id: string; name: string; arguments: string }>;
+  modelUsed: string;
+}
+
+export type OpenRouterOverrideFn = (req: OpenRouterCallOptions & { apiKey: string }) => Promise<OpenRouterCallResult>;
 
 function erfApprox(x: number): number {
   const sign = x >= 0 ? 1 : -1;
@@ -275,14 +445,32 @@ class QuantAIBrain {
   private broadcaster: BrainBroadcastFn = () => {};
   private onStyleAdaptedHook: (() => void) | null = null;
   private clientFactoryOverride: (() => any) | null = null;
+  private openRouterOverride: OpenRouterOverrideFn | null | undefined = undefined;
   private activeModel: string = getConfiguredAiModel();
+  private activeProvider: 'gemini' | 'openrouter' | 'none' = isGeminiConfigured()
+    ? 'gemini'
+    : isOpenRouterConfigured()
+    ? 'openrouter'
+    : 'none';
+  private geminiRateLimitedUntilMs = 0;
   private probeStatus: AiStartupProbeStatus = {
     checked: false,
     ok: false,
     configuredModel: getConfiguredAiModel(),
     activeModel: getConfiguredAiModel(),
+    activeProvider: 'none',
     fallbackUsed: false,
     attemptedModels: [],
+    warning: null,
+    checkedAt: null,
+  };
+  private openRouterProbe: OpenRouterProbeStatus = {
+    checked: false,
+    ok: false,
+    configured: isOpenRouterConfigured(),
+    sourceVar: resolveOpenRouterApiKey().sourceVar,
+    activeModel: getConfiguredOpenRouterModel(),
+    latencyMs: null,
     warning: null,
     checkedAt: null,
   };
@@ -305,12 +493,292 @@ class QuantAIBrain {
     this.clientFactoryOverride = fn;
   }
 
+  public setOpenRouterOverrideForTest(fn: OpenRouterOverrideFn | null | undefined) {
+    this.openRouterOverride = fn;
+  }
+
   public getActiveModel(): string {
     return this.activeModel || getConfiguredAiModel();
   }
 
+  public getActiveProvider(): 'gemini' | 'openrouter' | 'none' {
+    return this.activeProvider;
+  }
+
   public getProbeStatus(): AiStartupProbeStatus {
     return { ...this.probeStatus, attemptedModels: [...this.probeStatus.attemptedModels] };
+  }
+
+  public getOpenRouterProbeStatus(): OpenRouterProbeStatus {
+    const resolved = resolveOpenRouterApiKey();
+    return {
+      ...this.openRouterProbe,
+      configured: Boolean(resolved.key) || typeof this.openRouterOverride === 'function',
+      sourceVar: resolved.sourceVar || (typeof this.openRouterOverride === 'function' ? 'TEST_OVERRIDE' : null),
+    };
+  }
+
+  public isOpenRouterAvailable(): boolean {
+    if (this.openRouterOverride === null) return false;
+    if (typeof this.openRouterOverride === 'function') return true;
+    // Do not leak real OpenRouter HTTP calls during unit tests that mocked Gemini via setClientOverrideForTest
+    if (this.clientFactoryOverride !== null) return false;
+    return isOpenRouterConfigured();
+  }
+
+  public canUseAnyAi(): boolean {
+    const geminiReady = Boolean(getClient(this.clientFactoryOverride));
+    return geminiReady || this.isOpenRouterAvailable();
+  }
+
+  public isGeminiInCooldown(): boolean {
+    return this.geminiRateLimitedUntilMs > Date.now();
+  }
+
+  public getGeminiClient(): GoogleGenAI | null {
+    return getClient(this.clientFactoryOverride);
+  }
+
+  public markGeminiRateLimitedIfQuota(err: any): boolean {
+    if (isQuotaOrRateLimitError(err)) {
+      this.markGeminiRateLimited(err?.message || String(err));
+      return true;
+    }
+    return false;
+  }
+
+  public resetRateLimitCooldownForTest() {
+    this.geminiRateLimitedUntilMs = 0;
+  }
+
+  private markGeminiRateLimited(reason: string) {
+    const firstTrigger = !this.isGeminiInCooldown();
+    this.geminiRateLimitedUntilMs = Date.now() + 5 * 60_000;
+    if (firstTrigger) {
+      addSystemLog(
+        'WARN',
+        'AIBrain',
+        'Gemini rate limit/quota reached — activating OpenRouter fallback (5m cool-off)',
+        reason
+      );
+    }
+  }
+
+  public async callOpenRouterChat(opts: OpenRouterCallOptions): Promise<OpenRouterCallResult> {
+    if (this.openRouterOverride === null) {
+      throw new Error('OpenRouter fallback disabled.');
+    }
+    const apiKey = getOpenRouterApiKey() || (typeof this.openRouterOverride === 'function' ? 'test-openrouter-key' : '');
+    if (!apiKey) {
+      throw new Error('OPENROUTER_API_KEY is not configured in environment secrets.');
+    }
+
+    if (typeof this.openRouterOverride === 'function') {
+      return this.openRouterOverride({ ...opts, apiKey });
+    }
+
+    const baseUrl = (process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+    const primary = opts.model || getConfiguredOpenRouterModel();
+    const candidates = [primary, ...getOpenRouterFallbackModels(primary)];
+    const timeoutMs = opts.timeoutMs ?? 12_000;
+    let lastErr: Error | null = null;
+
+    for (const modelId of candidates) {
+      for (const tryJsonMode of opts.jsonMode ? [true, false] : [false]) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const body: Record<string, any> = {
+            model: modelId,
+            messages: opts.messages,
+          };
+          if (opts.maxTokens) body.max_tokens = opts.maxTokens;
+          if (tryJsonMode && !opts.tools?.length) {
+            body.response_format = { type: 'json_object' };
+          }
+          if (opts.tools && opts.tools.length > 0) {
+            body.tools = opts.tools;
+            body.tool_choice = 'auto';
+          }
+
+          const resp = await fetch(`${baseUrl}/chat/completions`, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+              'X-Title': 'QuantPilot',
+            },
+            body: JSON.stringify(body),
+          });
+
+          const rawText = await resp.text();
+          let data: any = null;
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            data = null;
+          }
+
+          if (!resp.ok) {
+            const errMsg = data?.error?.message || data?.message || rawText.slice(0, 240) || `HTTP ${resp.status}`;
+            // If provider/model rejects response_format json_object, retry without response_format
+            if (tryJsonMode && resp.status === 400 && /response_format|json_object/i.test(errMsg)) {
+              continue;
+            }
+            throw new Error(`OpenRouter HTTP ${resp.status} (${modelId}): ${errMsg}`);
+          }
+
+          const choice = data?.choices?.[0];
+          const msg = choice?.message || {};
+          const rawContent = msg.content;
+          const text = Array.isArray(rawContent)
+            ? rawContent.map((p: any) => (typeof p === 'string' ? p : p?.text || '')).join('')
+            : String(rawContent || '');
+          const toolCalls = Array.isArray(msg.tool_calls)
+            ? msg.tool_calls.map((tc: any) => ({
+                id: String(tc.id || randomUUID()),
+                name: String(tc.function?.name || ''),
+                arguments: String(tc.function?.arguments || '{}'),
+              }))
+            : [];
+
+          return {
+            text,
+            toolCalls,
+            modelUsed: String(data?.model || modelId),
+          };
+        } catch (err: any) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          if (err?.name === 'AbortError') {
+            lastErr = new Error(`OpenRouter (${modelId}) timed out after ${timeoutMs}ms`);
+          }
+          // Try next jsonMode or next fallback model
+          if (!(tryJsonMode && /response_format|json_object/i.test(lastErr.message))) {
+            break;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+
+    throw lastErr || new Error('OpenRouter request failed across all fallback models.');
+  }
+
+  /**
+   * Unified Gemini-first completion with automatic failover to OpenRouter when Gemini
+   * reaches rate/quota limits, errors, or is unconfigured while OpenRouter is set.
+   */
+  public async generateWithFallback(params: {
+    contents: any;
+    systemInstruction?: string;
+    responseMimeType?: string;
+    responseSchema?: any;
+    thinkingLevel?: ThinkingLevel;
+    jsonMode?: boolean;
+    timeoutMs?: number;
+    maxTokens?: number;
+  }): Promise<{ text: string; provider: 'gemini' | 'openrouter'; model: string; fallbackReason?: string }> {
+    const timeoutMs = params.timeoutMs ?? 12_000;
+    const ai = getClient(this.clientFactoryOverride);
+    let geminiErrMsg: string | null = null;
+
+    if (ai && !this.isGeminiInCooldown()) {
+      const modelToUse = this.getActiveModel();
+      try {
+        const config: Record<string, any> = {};
+        if (params.systemInstruction) config.systemInstruction = params.systemInstruction;
+        if (params.responseMimeType) config.responseMimeType = params.responseMimeType;
+        if (params.responseSchema) config.responseSchema = params.responseSchema;
+        if (params.thinkingLevel) config.thinkingConfig = { thinkingLevel: params.thinkingLevel };
+
+        const genPromise = ai.models.generateContent({
+          model: modelToUse,
+          contents: params.contents,
+          ...(Object.keys(config).length > 0 ? { config } : {}),
+        });
+
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        const res = await Promise.race([
+          genPromise,
+          new Promise<never>((_resolve, reject) => {
+            timeoutHandle = setTimeout(() => reject(new Error(`Gemini request timed out after ${timeoutMs}ms`)), timeoutMs);
+          }),
+        ]).finally(() => {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        });
+
+        this.activeProvider = 'gemini';
+        return {
+          text: String(res.text || ''),
+          provider: 'gemini',
+          model: modelToUse,
+        };
+      } catch (err: any) {
+        geminiErrMsg = err?.message || String(err);
+        if (isQuotaOrRateLimitError(err)) {
+          this.markGeminiRateLimited(geminiErrMsg || 'Gemini rate limit reached');
+        }
+      }
+    } else if (ai && this.isGeminiInCooldown()) {
+      geminiErrMsg = 'Gemini in 5m rate-limit cool-off window';
+    } else {
+      geminiErrMsg = 'GEMINI_API_KEY not configured';
+    }
+
+    if (this.isOpenRouterAvailable()) {
+      const userText =
+        typeof params.contents === 'string'
+          ? params.contents
+          : JSON.stringify(params.contents);
+      const messages: OpenRouterMessage[] = [];
+      if (params.systemInstruction) {
+        messages.push({
+          role: 'system',
+          content: params.jsonMode
+            ? `${params.systemInstruction}\n\nIMPORTANT: Respond with ONLY a valid JSON object matching the requested fields.`
+            : params.systemInstruction,
+        });
+      }
+      messages.push({ role: 'user', content: userText });
+
+      const orRes = await this.callOpenRouterChat({
+        messages,
+        jsonMode: params.jsonMode,
+        maxTokens: params.maxTokens,
+        timeoutMs,
+      });
+
+      this.activeProvider = 'openrouter';
+      this.openRouterProbe = {
+        ...this.openRouterProbe,
+        checked: true,
+        ok: true,
+        configured: true,
+        activeModel: orRes.modelUsed,
+        warning: null,
+        checkedAt: new Date().toISOString(),
+      };
+      if (geminiErrMsg && geminiErrMsg !== 'GEMINI_API_KEY not configured') {
+        addSystemLog(
+          'INFO',
+          'AIBrain',
+          `OpenRouter handled request via ${orRes.modelUsed}`,
+          `Fallback reason: ${geminiErrMsg}`
+        );
+      }
+
+      return {
+        text: orRes.text,
+        provider: 'openrouter',
+        model: `openrouter:${orRes.modelUsed}`,
+        fallbackReason: geminiErrMsg || undefined,
+      };
+    }
+
+    throw new Error(geminiErrMsg || 'No AI provider available.');
   }
 
   public getConfig(): AIBrainConfig {
@@ -672,7 +1140,10 @@ class QuantAIBrain {
   }
 
   public getStatus() {
-    const configured = isGeminiConfigured();
+    const geminiConfigured = isGeminiConfigured();
+    const openRouterResolved = resolveOpenRouterApiKey();
+    const openRouterConfigured = Boolean(openRouterResolved.key) || typeof this.openRouterOverride === 'function';
+    const configured = geminiConfigured || openRouterConfigured;
     const cfg = this.getConfig();
     let decisions: any[] = [];
     const stats = { total: 0, approvals: 0, cautions: 0, vetoes: 0, directives: 0, pulses: 0, learns: 0 };
@@ -736,16 +1207,41 @@ class QuantAIBrain {
     const configuredModel = getConfiguredAiModel();
     const activeModel = this.getActiveModel();
     const fallbackModels = getAiModelFallbackList(configuredModel);
+    const openRouterProbe = this.getOpenRouterProbeStatus();
+    const effectiveProvider: 'gemini' | 'openrouter' | 'none' =
+      this.activeProvider !== 'none'
+        ? this.activeProvider
+        : geminiConfigured
+        ? 'gemini'
+        : openRouterConfigured
+        ? 'openrouter'
+        : 'none';
+    const rateLimitedUntil =
+      this.geminiRateLimitedUntilMs > Date.now()
+        ? new Date(this.geminiRateLimitedUntilMs).toISOString()
+        : null;
+
     return {
       configured,
+      geminiConfigured,
+      openRouterConfigured,
+      openRouterSourceVar: openRouterProbe.sourceVar,
+      openRouterModel: openRouterProbe.activeModel,
+      openRouterFallbackModels: getOpenRouterFallbackModels(getConfiguredOpenRouterModel()),
+      openRouterProbe,
+      activeProvider: effectiveProvider,
+      geminiRateLimitedUntil: rateLimitedUntil,
       sourceVar,
       connected: configured && this.lastVerifyOk !== false,
       active,
       mode: active ? 'ACTIVE_COPILOT' : configured ? 'STANDBY' : 'NOT_CONFIGURED',
-      model: activeModel,
+      model: effectiveProvider === 'openrouter' ? `openrouter:${openRouterProbe.activeModel}` : activeModel,
       configuredModel,
       fallbackModels,
-      modelLabel: AI_BRAIN_LABEL,
+      modelLabel:
+        effectiveProvider === 'openrouter'
+          ? `OpenRouter Fallback (${openRouterProbe.activeModel})`
+          : AI_BRAIN_LABEL,
       probeStatus: this.getProbeStatus(),
       lastVerifiedAt: this.lastVerifiedAt,
       lastError: this.lastError,
@@ -765,13 +1261,68 @@ class QuantAIBrain {
         lessons: recentLessons,
       },
       authorityNotice:
-        'Gemini 4 Flash acts as the live trading brain — reviewing signals (approve, scale down, or veto) and learning only from statistically validated live-data trades (>=15 closed trades). If unavailable, the gate fails safe (reduces size 50% or skips) and never overrides the deterministic Python Risk Engine.',
+        'Gemini 4 Flash (with automatic OpenRouter fallback if Gemini hits quota/rate limits) acts as the live trading brain — reviewing signals (approve, scale down, or veto) and learning only from statistically validated live-data trades (>=15 closed trades). If unavailable, the gate fails safe (reduces size 50% or skips) and never overrides the deterministic Python Risk Engine.',
     };
+  }
+
+  public async probeOpenRouterFallback(): Promise<OpenRouterProbeStatus> {
+    const resolved = resolveOpenRouterApiKey();
+    const configured = Boolean(resolved.key) || typeof this.openRouterOverride === 'function';
+    const nowIso = new Date().toISOString();
+    if (!this.isOpenRouterAvailable()) {
+      this.openRouterProbe = {
+        checked: true,
+        ok: false,
+        configured,
+        sourceVar: resolved.sourceVar,
+        activeModel: getConfiguredOpenRouterModel(),
+        latencyMs: null,
+        warning: configured ? 'OpenRouter test override disabled.' : 'OPENROUTER_API_KEY is not set.',
+        checkedAt: nowIso,
+      };
+      return this.getOpenRouterProbeStatus();
+    }
+
+    const t0 = Date.now();
+    try {
+      const res = await this.callOpenRouterChat({
+        messages: [{ role: 'user', content: 'Respond strictly with the word ONLINE.' }],
+        maxTokens: 16,
+        timeoutMs: 8000,
+      });
+      const latencyMs = Date.now() - t0;
+      this.openRouterProbe = {
+        checked: true,
+        ok: true,
+        configured: true,
+        sourceVar: resolved.sourceVar || (typeof this.openRouterOverride === 'function' ? 'TEST_OVERRIDE' : null),
+        activeModel: res.modelUsed,
+        latencyMs,
+        warning: null,
+        checkedAt: new Date().toISOString(),
+      };
+      addSystemLog('INFO', 'AIBrain', `Verified OpenRouter fallback (${res.modelUsed})`, `Latency ${latencyMs}ms`);
+    } catch (err: any) {
+      const latencyMs = Date.now() - t0;
+      const warn = err?.message || 'OpenRouter fallback probe failed';
+      this.openRouterProbe = {
+        checked: true,
+        ok: false,
+        configured: true,
+        sourceVar: resolved.sourceVar,
+        activeModel: getConfiguredOpenRouterModel(),
+        latencyMs,
+        warning: warn,
+        checkedAt: new Date().toISOString(),
+      };
+      addSystemLog('WARN', 'AIBrain', 'OpenRouter fallback probe failed', warn);
+    }
+    return this.getOpenRouterProbeStatus();
   }
 
   /**
    * Startup probe verifying AI_MODEL (default 'gemini-4-hydrogen') and falling back
-   * across AI_MODEL_FALLBACKS if unavailable. Surfaces a loud warning on failure.
+   * across AI_MODEL_FALLBACKS and OpenRouter if unavailable. Surfaces a loud warning on failure.
    */
   public async runStartupProbe(): Promise<AiStartupProbeStatus> {
     const configuredModel = getConfiguredAiModel();
@@ -780,14 +1331,40 @@ class QuantAIBrain {
     const ai = getClient(this.clientFactoryOverride);
 
     if (!ai) {
+      if (this.isOpenRouterAvailable()) {
+        const orProbe = await this.probeOpenRouterFallback();
+        if (orProbe.ok) {
+          this.activeProvider = 'openrouter';
+          this.activeModel = `openrouter:${orProbe.activeModel}`;
+          this.lastVerifiedAt = orProbe.checkedAt;
+          this.lastVerifyOk = true;
+          this.lastError = null;
+          this.probeStatus = {
+            checked: true,
+            ok: true,
+            configuredModel,
+            activeModel: `openrouter:${orProbe.activeModel}`,
+            activeProvider: 'openrouter',
+            fallbackUsed: true,
+            attemptedModels: [configuredModel, `openrouter:${orProbe.activeModel}`],
+            warning: null,
+            checkedAt: orProbe.checkedAt,
+          };
+          this.broadcaster('brain:update', this.getStatus());
+          return this.getProbeStatus();
+        }
+      }
+
+      this.activeProvider = 'none';
       this.activeModel = configuredModel;
       this.lastVerifyOk = false;
-      this.lastError = 'GEMINI_API_KEY is not configured in environment secrets.';
+      this.lastError = 'GEMINI_API_KEY / OPENROUTER_API_KEY is not configured in environment secrets.';
       this.probeStatus = {
         checked: true,
         ok: false,
         configuredModel,
         activeModel: configuredModel,
+        activeProvider: 'none',
         fallbackUsed: false,
         attemptedModels: [configuredModel],
         warning: `AI_MODEL (${configuredModel}) unavailable: GEMINI_API_KEY is not set; gate will fail-safe reduce/skip.`,
@@ -801,6 +1378,7 @@ class QuantAIBrain {
     const attemptedModels: string[] = [];
     let primaryErrMsg = '';
     let lastErrMsg = '';
+    let hitRateLimit = false;
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const candidate = candidates[idx];
@@ -815,6 +1393,7 @@ class QuantAIBrain {
         const warning = fallbackUsed
           ? `Primary AI_MODEL "${configuredModel}" probe failed (${primaryErrMsg}); fell back to "${candidate}".`
           : null;
+        this.activeProvider = 'gemini';
         this.activeModel = candidate;
         this.lastVerifiedAt = new Date().toISOString();
         this.lastVerifyOk = true;
@@ -824,6 +1403,7 @@ class QuantAIBrain {
           ok: true,
           configuredModel,
           activeModel: candidate,
+          activeProvider: 'gemini',
           fallbackUsed,
           attemptedModels,
           warning,
@@ -842,16 +1422,56 @@ class QuantAIBrain {
         } else {
           addSystemLog('INFO', 'AIBrain', `Verified AI_MODEL "${candidate}" on startup probe`);
         }
+
+        // Also pre-verify OpenRouter standby fallback when configured
+        if (this.isOpenRouterAvailable()) {
+          await this.probeOpenRouterFallback();
+        }
+
         this.broadcaster('brain:update', this.getStatus());
         return this.getProbeStatus();
       } catch (err: any) {
         const msg = err?.message || `Model ${candidate} probe failed`;
+        if (isQuotaOrRateLimitError(err)) hitRateLimit = true;
         if (idx === 0) primaryErrMsg = msg;
         lastErrMsg = msg;
       }
     }
 
+    if (hitRateLimit) {
+      this.markGeminiRateLimited(lastErrMsg);
+    }
+
+    // All Gemini models failed/rate-limited -> fail over to OpenRouter if configured
+    if (this.isOpenRouterAvailable()) {
+      const orProbe = await this.probeOpenRouterFallback();
+      attemptedModels.push(`openrouter:${orProbe.activeModel}`);
+      if (orProbe.ok) {
+        const warning = `Gemini unavailable (${lastErrMsg}); OpenRouter fallback active (${orProbe.activeModel}).`;
+        this.activeProvider = 'openrouter';
+        this.activeModel = configuredModel;
+        this.lastVerifiedAt = orProbe.checkedAt;
+        this.lastVerifyOk = true;
+        this.lastError = warning;
+        this.probeStatus = {
+          checked: true,
+          ok: true,
+          configuredModel,
+          activeModel: `openrouter:${orProbe.activeModel}`,
+          activeProvider: 'openrouter',
+          fallbackUsed: true,
+          attemptedModels,
+          warning,
+          checkedAt: orProbe.checkedAt,
+        };
+        addSystemLog('WARN', 'AIBrain', `OpenRouter fallback active: ${orProbe.activeModel}`, warning);
+        this.broadcaster('brain:update', this.getStatus());
+        return this.getProbeStatus();
+      }
+    }
+
     const failWarning = `AI_MODEL startup probe failed for all candidates (${attemptedModels.join(', ')}): ${lastErrMsg}`;
+    this.activeProvider = 'none';
     this.activeModel = configuredModel;
     this.lastVerifiedAt = nowIso;
     this.lastVerifyOk = false;
@@ -861,6 +1481,7 @@ class QuantAIBrain {
       ok: false,
       configuredModel,
       activeModel: configuredModel,
+      activeProvider: 'none',
       fallbackUsed: false,
       attemptedModels,
       warning: failWarning,
@@ -879,30 +1500,51 @@ class QuantAIBrain {
     return this.getProbeStatus();
   }
 
-  public async testConnection(): Promise<{ ok: boolean; status: string; model: string; latencyMs: number; message: string; probeStatus?: AiStartupProbeStatus }> {
+  public async testConnection(): Promise<{
+    ok: boolean;
+    status: string;
+    model: string;
+    provider?: string;
+    latencyMs: number;
+    message: string;
+    probeStatus?: AiStartupProbeStatus;
+    openRouterProbe?: OpenRouterProbeStatus;
+  }> {
     const t0 = Date.now();
+    this.geminiRateLimitedUntilMs = 0; // Reset cool-off on explicit manual test
     const probe = await this.runStartupProbe();
+    const orProbe = this.getOpenRouterProbeStatus();
     const latencyMs = Date.now() - t0;
     if (!probe.ok) {
-      const configured = isGeminiConfigured();
+      const configured = isAnyAiProviderConfigured();
       return {
         ok: false,
         status: configured ? 'error' : 'not_configured',
         model: probe.activeModel,
+        provider: probe.activeProvider,
         latencyMs,
-        message: probe.warning || this.lastError || 'Gemini API connection failed',
+        message: probe.warning || this.lastError || 'AI API connection failed',
         probeStatus: probe,
+        openRouterProbe: orProbe,
       };
     }
+    const orSuffix =
+      probe.activeProvider === 'gemini' && orProbe.checked
+        ? orProbe.ok
+          ? ` OpenRouter standby ready (${orProbe.activeModel}).`
+          : ` OpenRouter standby error: ${orProbe.warning}.`
+        : '';
     return {
       ok: true,
       status: 'connected',
       model: probe.activeModel,
+      provider: probe.activeProvider,
       latencyMs,
       message: probe.fallbackUsed
-        ? `Connected via fallback model ${probe.activeModel} (${latencyMs}ms). ${probe.warning}`
-        : `Connected to ${AI_BRAIN_LABEL} (${probe.activeModel}) (${latencyMs}ms).`,
+        ? `Connected via fallback ${probe.activeModel} (${latencyMs}ms). ${probe.warning || ''}${orSuffix}`.trim()
+        : `Connected to ${AI_BRAIN_LABEL} (${probe.activeModel}) (${latencyMs}ms).${orSuffix}`,
       probeStatus: probe,
+      openRouterProbe: orProbe,
     };
   }
 
@@ -1018,12 +1660,11 @@ class QuantAIBrain {
       };
     };
 
-    const ai = getClient(this.clientFactoryOverride);
-    if (!ai) {
-      return failSafeUnavailable('GEMINI_API_KEY not configured', 0);
+    if (!this.canUseAnyAi()) {
+      return failSafeUnavailable('GEMINI_API_KEY / OPENROUTER_API_KEY not configured', 0);
     }
 
-    // Light pacing guard so burst scalping cycles do not spam Gemini quota
+    // Light pacing guard so burst scalping cycles do not spam quota
     if (Date.now() - this.lastSignalCallAt < 1200) {
       await new Promise((r) => setTimeout(r, 350));
     }
@@ -1064,7 +1705,6 @@ class QuantAIBrain {
         : 'Active mode is LONG HOLDING: focus on multi-day trend alignment, regime health, and wider asymmetric reward-to-risk.';
 
     const t0 = Date.now();
-    const modelToUse = this.getActiveModel();
     try {
       const prompt = JSON.stringify({
         tradingStyle: style,
@@ -1095,30 +1735,29 @@ class QuantAIBrain {
         recentHeadlines: (params.recentHeadlines || []).slice(0, 3),
       });
 
-      const res = await ai.models.generateContent({
-        model: modelToUse,
-        contents: `Evaluate this paper BUY signal that already passed deterministic quantitative risk limits and the capital budget cap. ${styleGuidance}\n\nIMPORTANT GOVERNANCE RULE: You may ONLY approve at current risk-engine cap (sizeMultiplier = 1.0), reduce size (CAUTION, 0.5–0.85), or VETO (0.0). You can NEVER increase position size above 1.0x.\n\nReturn APPROVE (sizeMultiplier 1.0), CAUTION (reduce sizing 0.5–0.85), or VETO (block entry due to clear risk-reward flaw, meta-model warning, catalyst trap, drawdown strain, or contradiction with validated lessons).\n\nContext JSON:\n${prompt}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'You are QuantPilot AI Trading Brain (Gemini 4 Flash). Be decisive, practical, concise (1-2 sentence thesis), and strictly grounded in the JSON, metaModel calibrated probability/live accuracy, and validated lessons. Never increase size above 1.0x.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              verdict: { type: Type.STRING, description: 'Strictly one of APPROVE, CAUTION, or VETO.' },
-              confidencePct: { type: Type.INTEGER, description: '0 to 100 confidence in this decision.' },
-              sizeMultiplier: { type: Type.NUMBER, description: '0.0 to 1.0 ONLY (1.0 for APPROVE, 0.5-0.85 for CAUTION, 0 for VETO). Never > 1.0.' },
-              thesis: { type: Type.STRING, description: 'Concise 1-2 sentence quantitative rationale referencing style, meta-model, or lessons if relevant.' },
-              riskFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
-            },
-            required: ['verdict', 'confidencePct', 'sizeMultiplier', 'thesis', 'riskFlags'],
+      const genRes = await this.generateWithFallback({
+        contents: `Evaluate this paper BUY signal that already passed deterministic quantitative risk limits and the capital budget cap. ${styleGuidance}\n\nIMPORTANT GOVERNANCE RULE: You may ONLY approve at current risk-engine cap (sizeMultiplier = 1.0), reduce size (CAUTION, 0.5–0.85), or VETO (0.0). You can NEVER increase position size above 1.0x.\n\nReturn JSON with exact keys {"verdict": "APPROVE"|"CAUTION"|"VETO", "confidencePct": 0..100, "sizeMultiplier": 0.0..1.0, "thesis": "1-2 sentences", "riskFlags": string[]}.\n\nContext JSON:\n${prompt}`,
+        systemInstruction:
+          'You are QuantPilot AI Trading Brain. Be decisive, practical, concise (1-2 sentence thesis), and strictly grounded in the JSON, metaModel calibrated probability/live accuracy, and validated lessons. Never increase size above 1.0x.',
+        thinkingLevel: ThinkingLevel.LOW,
+        responseMimeType: 'application/json',
+        jsonMode: true,
+        timeoutMs: 10_000,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            verdict: { type: Type.STRING, description: 'Strictly one of APPROVE, CAUTION, or VETO.' },
+            confidencePct: { type: Type.INTEGER, description: '0 to 100 confidence in this decision.' },
+            sizeMultiplier: { type: Type.NUMBER, description: '0.0 to 1.0 ONLY (1.0 for APPROVE, 0.5-0.85 for CAUTION, 0 for VETO). Never > 1.0.' },
+            thesis: { type: Type.STRING, description: 'Concise 1-2 sentence quantitative rationale referencing style, meta-model, or lessons if relevant.' },
+            riskFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
           },
+          required: ['verdict', 'confidencePct', 'sizeMultiplier', 'thesis', 'riskFlags'],
         },
       });
 
       const latencyMs = Date.now() - t0;
-      const parsed = JSON.parse((res.text || '{}').trim());
+      const parsed = JSON.parse(extractJsonText(genRes.text || '{}') || '{}');
       const rawVerdict = String(parsed.verdict || 'APPROVE').toUpperCase();
       let verdict: 'APPROVE' | 'CAUTION' | 'VETO' =
         rawVerdict === 'VETO' ? 'VETO' : rawVerdict === 'CAUTION' ? 'CAUTION' : 'APPROVE';
@@ -1139,6 +1778,9 @@ class QuantAIBrain {
 
       const thesis = String(parsed.thesis || 'Reviewed against trading style, meta-model probability, regime, and learned lessons.');
       const riskFlags = Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map((f: any) => String(f)).slice(0, 6) : [];
+      if (genRes.provider === 'openrouter' && !riskFlags.includes('OPENROUTER_FALLBACK')) {
+        riskFlags.push('OPENROUTER_FALLBACK');
+      }
 
       this.lastVerifiedAt = new Date().toISOString();
       this.lastVerifyOk = true;
@@ -1155,7 +1797,7 @@ class QuantAIBrain {
         sizeMultiplier,
         thesis,
         riskFlags,
-        model: modelToUse,
+        model: genRes.model,
         latencyMs,
       });
 
@@ -1243,14 +1885,13 @@ class QuantAIBrain {
       };
     }
 
-    const ai = getClient(this.clientFactoryOverride);
-    if (!ai) {
+    if (!this.canUseAnyAi()) {
       return {
         ok: false,
         skipped: true,
         style: targetStyle,
         tradesAnalyzed: recentTrades.length,
-        reason: 'GEMINI_API_KEY is not configured; live trade learning is on standby.',
+        reason: 'GEMINI_API_KEY / OPENROUTER_API_KEY is not configured; live trade learning is on standby.',
       };
     }
 
@@ -1328,53 +1969,52 @@ class QuantAIBrain {
         existingActiveLessons: existingLessons,
       };
 
-      const modelToUse = this.getActiveModel();
-      const res = await ai.models.generateContent({
-        model: modelToUse,
-        contents: `Analyze these recent closed demo trades for ${targetStyle} trading on a $${styleCfg.capitalBudgetUsd} capital budget (inside a $100,000 demo pool). Extract 1 to 3 NEW, specific, actionable lessons (avoid repeating existingActiveLessons verbatim). NOTE: Lessons only become active once >=${MIN_LESSON_EVIDENCE_TRADES} closed trades confirm statistical significance. If sample statistics clearly justify modest parameter tightening within safeBounds (AI can never loosen stop-loss, trailing stop, or max hold limits), propose disciplined adjustments; otherwise omit adjustment fields.\n\nContext JSON:\n${JSON.stringify(contextPayload)}`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'You are QuantPilot Adaptive Trading Brain (Gemini 4 Flash). Focus on catching consistent small profits, protecting capital with tight stops, cutting losing patterns early, and avoiding overfitting on tiny samples. Never fabricate trades or numbers, and never propose loosening risk limits.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING, description: 'Concise 1-2 sentence executive reflection on what worked and what to improve.' },
-              confidencePct: { type: Type.INTEGER, description: '0-100 confidence given sample size.' },
-              lessons: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    category: { type: Type.STRING, description: 'One of ENTRY, EXIT, RISK, SYMBOL, REGIME.' },
-                    symbol: { type: Type.STRING, description: 'Optional ticker symbol if lesson is asset-specific.' },
-                    lesson: { type: Type.STRING, description: 'Concrete 1-sentence actionable rule for future trades.' },
-                    confidencePct: { type: Type.INTEGER },
-                  },
-                  required: ['category', 'lesson', 'confidencePct'],
-                },
-              },
-              adjustments: {
+      const genRes = await this.generateWithFallback({
+        contents: `Analyze these recent closed demo trades for ${targetStyle} trading on a $${styleCfg.capitalBudgetUsd} capital budget (inside a $100,000 demo pool). Extract 1 to 3 NEW, specific, actionable lessons (avoid repeating existingActiveLessons verbatim). NOTE: Lessons only become active once >=${MIN_LESSON_EVIDENCE_TRADES} closed trades confirm statistical significance. If sample statistics clearly justify modest parameter tightening within safeBounds (AI can never loosen stop-loss, trailing stop, or max hold limits), propose disciplined adjustments; otherwise omit adjustment fields.\n\nReturn JSON: {"summary": string, "confidencePct": integer, "lessons": [{"category": "ENTRY"|"EXIT"|"RISK"|"SYMBOL"|"REGIME", "symbol": string|null, "lesson": string, "confidencePct": integer}], "adjustments": optional object}.\n\nContext JSON:\n${JSON.stringify(contextPayload)}`,
+        systemInstruction:
+          'You are QuantPilot Adaptive Trading Brain. Focus on catching consistent small profits, protecting capital with tight stops, cutting losing patterns early, and avoiding overfitting on tiny samples. Never fabricate trades or numbers, and never propose loosening risk limits.',
+        thinkingLevel: ThinkingLevel.LOW,
+        responseMimeType: 'application/json',
+        jsonMode: true,
+        timeoutMs: 15_000,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING, description: 'Concise 1-2 sentence executive reflection on what worked and what to improve.' },
+            confidencePct: { type: Type.INTEGER, description: '0-100 confidence given sample size.' },
+            lessons: {
+              type: Type.ARRAY,
+              items: {
                 type: Type.OBJECT,
                 properties: {
-                  takeProfitPct: { type: Type.NUMBER },
-                  stopLossPct: { type: Type.NUMBER },
-                  trailingStopPct: { type: Type.NUMBER },
-                  minOpportunityScore: { type: Type.INTEGER },
-                  maxHoldMinutes: { type: Type.INTEGER },
-                  preferSymbols: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  avoidSymbols: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  category: { type: Type.STRING, description: 'One of ENTRY, EXIT, RISK, SYMBOL, REGIME.' },
+                  symbol: { type: Type.STRING, description: 'Optional ticker symbol if lesson is asset-specific.' },
+                  lesson: { type: Type.STRING, description: 'Concrete 1-sentence actionable rule for future trades.' },
+                  confidencePct: { type: Type.INTEGER },
                 },
+                required: ['category', 'lesson', 'confidencePct'],
               },
             },
-            required: ['summary', 'confidencePct', 'lessons'],
+            adjustments: {
+              type: Type.OBJECT,
+              properties: {
+                takeProfitPct: { type: Type.NUMBER },
+                stopLossPct: { type: Type.NUMBER },
+                trailingStopPct: { type: Type.NUMBER },
+                minOpportunityScore: { type: Type.INTEGER },
+                maxHoldMinutes: { type: Type.INTEGER },
+                preferSymbols: { type: Type.ARRAY, items: { type: Type.STRING } },
+                avoidSymbols: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+            },
           },
+          required: ['summary', 'confidencePct', 'lessons'],
         },
       });
 
+      const modelToUse = genRes.model;
       const latencyMs = Date.now() - t0;
-      const parsed = JSON.parse((res.text || '{}').trim());
+      const parsed = JSON.parse(extractJsonText(genRes.text || '{}') || '{}');
       const summary = String(parsed.summary || 'Completed post-trade learning review.');
       const confidencePct = Math.max(0, Math.min(100, Math.round(Number(parsed.confidencePct ?? 65))));
 
@@ -1445,8 +2085,14 @@ class QuantAIBrain {
               .map((c) => `${c.key} ${JSON.stringify(c.before)}→${JSON.stringify(c.after)}`)
               .join(', ')}.`
           : summary,
-        riskFlags: [targetStyle, `${sample.length}_TRADES`, autoAdaptApplied ? 'AUTO_ADAPTED' : 'OBSERVATION'],
+        riskFlags: [
+          targetStyle,
+          `${sample.length}_TRADES`,
+          autoAdaptApplied ? 'AUTO_ADAPTED' : 'OBSERVATION',
+          ...(genRes.provider === 'openrouter' ? ['OPENROUTER_FALLBACK'] : []),
+        ],
         suggestedParams: parsed.adjustments || null,
+        model: modelToUse,
         latencyMs,
       });
 
@@ -1489,9 +2135,8 @@ class QuantAIBrain {
    * Generates a live executive Market & Portfolio Brain Pulse across all connected APIs.
    */
   public async runLivePulse(): Promise<any> {
-    const ai = getClient(this.clientFactoryOverride);
-    if (!ai) {
-      throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+    if (!this.canUseAnyAi()) {
+      throw new Error('GEMINI_API_KEY / OPENROUTER_API_KEY is not configured in environment secrets.');
     }
 
     const t0 = Date.now();
@@ -1559,32 +2204,36 @@ class QuantAIBrain {
       recentNews,
     };
 
-    const res = await ai.models.generateContent({
-      model: this.getActiveModel(),
-      contents: `Synthesize a crisp live executive QuantPilot AI Brain Pulse based strictly on this real telemetry JSON. Cover the active trading style (${styleCfg.activeStyle}), $${styleCfg.capitalBudgetUsd} budget performance today, API connection health, top risk priority, and immediate recommended action.\n\n${JSON.stringify(payload)}`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You are the central AI Brain inside QuantPilot (Gemini 4 Flash). Never fabricate metrics. Clearly distinguish live API feeds vs demo/paper state. Be direct, practical, and concise (3-4 sentences max in thesis).',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            stance: { type: Type.STRING, description: 'e.g. CONSTRUCTIVE, DEFENSIVE, NEUTRAL, CAUTIOUS' },
-            confidencePct: { type: Type.INTEGER },
-            thesis: { type: Type.STRING },
-            riskFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          },
-          required: ['stance', 'confidencePct', 'thesis', 'riskFlags'],
+    const genRes = await this.generateWithFallback({
+      contents: `Synthesize a crisp live executive QuantPilot AI Brain Pulse based strictly on this real telemetry JSON. Cover the active trading style (${styleCfg.activeStyle}), $${styleCfg.capitalBudgetUsd} budget performance today, API connection health, top risk priority, and immediate recommended action.\n\nReturn JSON: {"stance": string, "confidencePct": integer, "thesis": string, "riskFlags": string[]}.\n\n${JSON.stringify(payload)}`,
+      systemInstruction:
+        'You are the central AI Brain inside QuantPilot. Never fabricate metrics. Clearly distinguish live API feeds vs demo/paper state. Be direct, practical, and concise (3-4 sentences max in thesis).',
+      thinkingLevel: ThinkingLevel.LOW,
+      responseMimeType: 'application/json',
+      jsonMode: true,
+      timeoutMs: 15_000,
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          stance: { type: Type.STRING, description: 'e.g. CONSTRUCTIVE, DEFENSIVE, NEUTRAL, CAUTIOUS' },
+          confidencePct: { type: Type.INTEGER },
+          thesis: { type: Type.STRING },
+          riskFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
         },
+        required: ['stance', 'confidencePct', 'thesis', 'riskFlags'],
       },
     });
 
     const latencyMs = Date.now() - t0;
-    const parsed = JSON.parse((res.text || '{}').trim());
+    const parsed = JSON.parse(extractJsonText(genRes.text || '{}') || '{}');
     this.lastVerifiedAt = new Date().toISOString();
     this.lastVerifyOk = true;
     this.lastError = null;
+
+    const flags = Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map((x: any) => String(x)) : [];
+    if (genRes.provider === 'openrouter' && !flags.includes('OPENROUTER_FALLBACK')) {
+      flags.push('OPENROUTER_FALLBACK');
+    }
 
     const saved = this.recordDecision({
       source: 'MARKET_PULSE',
@@ -1593,12 +2242,18 @@ class QuantAIBrain {
       confidencePct: Number(parsed.confidencePct ?? 75),
       sizeMultiplier: 1.0,
       thesis: String(parsed.thesis || 'Live telemetry pulse complete.'),
-      riskFlags: Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map((x: any) => String(x)) : [],
+      riskFlags: flags,
+      model: genRes.model,
       latencyMs,
     });
 
-    addSystemLog('INFO', 'AIBrain', `Generated live market pulse (${parsed.stance || 'NEUTRAL'})`, `Latency ${latencyMs}ms`);
-    return { ok: true, id: saved.id, createdAt: saved.createdAt, latencyMs, ...parsed, status: this.getStatus() };
+    addSystemLog(
+      'INFO',
+      'AIBrain',
+      `Generated live market pulse (${parsed.stance || 'NEUTRAL'}) via ${genRes.model}`,
+      `Latency ${latencyMs}ms`
+    );
+    return { ok: true, id: saved.id, createdAt: saved.createdAt, latencyMs, model: genRes.model, provider: genRes.provider, ...parsed, status: this.getStatus() };
   }
 }
 

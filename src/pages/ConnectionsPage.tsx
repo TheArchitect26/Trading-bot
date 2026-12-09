@@ -111,6 +111,30 @@ export const ConnectionsPage: React.FC = () => {
               {brain?.active ? 'ACTIVE CO-PILOT' : brain?.configured ? 'STANDBY' : 'NOT SET'}
             </div>
             <div className="text-[11px] text-slate-500 mt-0.5">{brain?.stats?.total ?? 0} decisions logged</div>
+            <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
+              OpenRouter Fallback:{' '}
+              <span
+                className={cn(
+                  brain?.activeProvider === 'openrouter'
+                    ? 'text-sky-500 font-semibold'
+                    : brain?.openRouterProbe?.ok
+                    ? 'text-emerald-500 font-semibold'
+                    : brain?.openRouterConfigured
+                    ? 'text-amber-500 font-semibold'
+                    : 'text-slate-400'
+                )}
+              >
+                {brain?.activeProvider === 'openrouter'
+                  ? 'ACTIVE'
+                  : brain?.openRouterProbe?.checked
+                  ? brain?.openRouterProbe?.ok
+                    ? 'READY'
+                    : 'ERROR'
+                  : brain?.openRouterConfigured
+                  ? 'CONFIGURED'
+                  : 'NOT SET'}
+              </span>
+            </div>
           </div>
 
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">

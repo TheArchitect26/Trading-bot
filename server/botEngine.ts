@@ -288,8 +288,8 @@ function buildIntradayCandidates(params: {
       } else if (item.isBreakout || relVol >= 1.15) {
         setupLabel = 'Volume Breakout Scalp';
         setupBoost = 7;
-      } else if (effectiveScore >= styleParams.minOpportunityScore + 4) {
-        setupLabel = 'High-Rank Liquidity Scalp';
+      } else if (effectiveScore >= styleParams.minOpportunityScore) {
+        setupLabel = 'Balanced Liquidity Scalp';
         setupBoost = 2;
       } else {
         continue;
@@ -305,8 +305,8 @@ function buildIntradayCandidates(params: {
       } else if (item.isBreakout) {
         setupLabel = 'Intraday Range Breakout';
         setupBoost = 7;
-      } else if (effectiveScore >= styleParams.minOpportunityScore + 6) {
-        setupLabel = 'Scanner Leader Intraday';
+      } else if (effectiveScore >= styleParams.minOpportunityScore) {
+        setupLabel = 'Intraday Balanced Momentum';
         setupBoost = 2;
       } else {
         continue;
@@ -316,9 +316,10 @@ function buildIntradayCandidates(params: {
     const sl = Number((price * (1 - styleParams.stopLossPct / 100)).toFixed(4));
     const tp = Number((price * (1 + styleParams.takeProfitPct / 100)).toFixed(4));
     const confidence = Math.min(92, Math.max(52, Math.round(effectiveScore + setupBoost)));
+    const isSimulated = item.isSimulated !== false;
 
     candidates.push({
-      score: effectiveScore + setupBoost,
+      score: effectiveScore + setupBoost + (isSimulated ? 0 : 4),
       signal: {
         symbol: sym,
         strategyId: style === 'SCALPING' ? 'intraday_scalper' : 'intraday_daytrader',
@@ -332,6 +333,8 @@ function buildIntradayCandidates(params: {
         sector: item.sector || 'Other',
         assetClass: item.assetClass || (sym.includes('-USD') ? 'crypto' : 'stock'),
         isIntradaySynthetic: true,
+        isSimulated,
+        dataSource: isSimulated ? 'demo_sim' : 'live_api',
         indicators: { rsi14: rsi, relativeVolume: relVol, volume: item.volume || 2_500_000 },
         reason: `${setupLabel}: score ${rawScore.toFixed(0)}${prefBonus ? ' (+pref)' : ''}, RSI ${rsi.toFixed(1)}, move ${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%, relVol ${relVol.toFixed(2)}x · TP +${styleParams.takeProfitPct}% / SL -${styleParams.stopLossPct}% / max ${styleParams.maxHoldMinutes}m`,
       },
@@ -340,7 +343,7 @@ function buildIntradayCandidates(params: {
 
   return candidates
     .sort((a, b) => b.score - a.score)
-    .slice(0, 6)
+    .slice(0, 12)
     .map((c) => c.signal);
 }
 
@@ -348,6 +351,24 @@ class AutomatedBotEngine {
   private timer: NodeJS.Timeout | null = null;
   private isCycleRunning = false;
   private closedSinceLastLearn = 0;
+  private lastCycleError: string | null = null;
+  private lastRunDiagnostics: {
+    finishedAt: string | null;
+    scannedCount: number;
+    candidatesTotal: number;
+    entriesPlaced: number;
+    exitsPlaced: number;
+    vetoedRisk: number;
+    vetoedAi: number;
+    vetoedRegime: number;
+    vetoedDrift: number;
+    vetoedMeta: number;
+    skippedBudget: number;
+    skippedSystem: number;
+    rejectedExec: number;
+    dailyCapReached: boolean;
+    topReason: string | null;
+  } | null = null;
   private broadcaster: BotBroadcastFn = () => {};
   private onKillSwitchHook: (() => void) | null = null;
 
@@ -444,6 +465,13 @@ class AutomatedBotEngine {
       deployedUsd: dailyPerformance.deployedUsd,
       remainingBudgetUsd: dailyPerformance.remainingBudgetUsd,
       closedSinceLastLearn: this.closedSinceLastLearn,
+      activeLoop: Boolean(this.timer),
+      isCycleRunning: this.isCycleRunning,
+      lastCycleError: this.lastCycleError,
+      lastRunDiagnostics: this.lastRunDiagnostics,
+      systemControl: getSystemControlState(),
+      marketFeedMode: marketData.isLiveEnabled() ? 'live_api' : 'demo_sim',
+      marketStatus: marketData.getStatus(),
       styleConfig,
       dailyPerformance,
       updatedAt: row?.updated_at || new Date().toISOString(),
@@ -586,6 +614,8 @@ class AutomatedBotEngine {
 
     for (const pos of openPositions) {
       const curP = Number(pos.current_price || pos.avg_entry_price);
+      const hasLivePosBars =
+        marketData.isLiveEnabled() && marketData.getPersistedBars(pos.symbol, '1D', 30).length >= 30;
       const fill = executePaperOrderTx({
         clientOrderId: `flatten_${pos.symbol}_${Date.now()}_${randomUUID().slice(0, 6)}`,
         symbol: pos.symbol,
@@ -601,7 +631,7 @@ class AutomatedBotEngine {
         slippageBps: tradingCfg.slippageBps,
         tradingStyle: pos.trading_style || styleCfg.activeStyle,
         exitCategory,
-        dataSource: marketData.isLiveEnabled() ? 'live_api' : 'demo_sim',
+        dataSource: hasLivePosBars ? 'live_api' : 'demo_sim',
         signalPrice: curP,
       });
       if (!fill.duplicate && 'closedTrade' in fill && fill.closedTrade) {
@@ -669,8 +699,26 @@ class AutomatedBotEngine {
     let ordersPlaced = 0;
     let vetoedCount = 0;
     let exitsCount = 0;
+    const diag = {
+      vetoedRisk: 0,
+      vetoedAi: 0,
+      vetoedRegime: 0,
+      vetoedDrift: 0,
+      vetoedMeta: 0,
+      skippedBudget: 0,
+      skippedSystem: 0,
+      rejectedExec: 0,
+      dailyCapReached: false,
+      reasons: [] as string[],
+    };
+    const pushDiagReason = (r: string) => {
+      if (r && diag.reasons.length < 5 && !diag.reasons.includes(r)) {
+        diag.reasons.push(r);
+      }
+    };
 
     try {
+      this.lastCycleError = null;
       const tradingCfg = getSetting<Record<string, any>>('trading', { feeBps: 5, slippageBps: 5, paperAutoExecute: true });
       const riskCfg = getSetting<Record<string, any>>('risk', {});
       const styleCfg = getBotStyleConfig();
@@ -682,7 +730,9 @@ class AutomatedBotEngine {
       marketData.advanceDemoTick();
       this.setState('SCANNING', `[${styleLabel}] Scanning universe & indicators ($${styleCfg.capitalBudgetUsd.toLocaleString()} cap)...`);
 
-      const scanRes = await marketData.scanMarket({});
+      const openPositionsPre = db.prepare(`SELECT symbol FROM positions WHERE account_id = 'paper_primary'`).all() as Array<{ symbol: string }>;
+      const priorityExtras = ['SPY', 'BTC-USD', ...openPositionsPre.map((p) => p.symbol)];
+      const { scanResult: scanRes, externalBars: scanExternalBars } = await marketData.scanMarketWithBars({}, priorityExtras);
       scannedCount = scanRes.totalScanned || 0;
       const priceMap = new Map<string, any>();
       for (const item of scanRes.items || []) {
@@ -725,6 +775,8 @@ class AutomatedBotEngine {
         if (evalExit.shouldExit && evalExit.exitReason && evalExit.exitCategory) {
           this.setState('EXITING', `[${styleLabel}] Closing ${pos.symbol}: ${evalExit.exitReason}`);
           const exitClientId = `bot_exit_${pos.symbol}_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          const scanItemForPos = priceMap.get(pos.symbol);
+          const posHasLiveBars = Boolean(scanExternalBars?.[pos.symbol]?.length) || (scanItemForPos ? !scanItemForPos.isSimulated : false);
           const fill = executePaperOrderTx({
             clientOrderId: exitClientId,
             symbol: pos.symbol,
@@ -740,7 +792,7 @@ class AutomatedBotEngine {
             slippageBps: tradingCfg.slippageBps,
             tradingStyle: pos.trading_style || activeStyle,
             exitCategory: evalExit.exitCategory,
-            dataSource: marketData.isLiveEnabled() ? 'live_api' : 'demo_sim',
+            dataSource: posHasLiveBars ? 'live_api' : 'demo_sim',
             signalPrice: pos.current_price,
           });
           if (!fill.duplicate) {
@@ -797,20 +849,23 @@ class AutomatedBotEngine {
       const openSymbolSet = new Set<string>(openSymbols.map((s: string) => s.toUpperCase()));
       const pendingOrders = db.prepare(`SELECT * FROM orders WHERE account_id = 'paper_primary' AND status = 'PENDING'`).all() as any[];
 
-      const cycleSymbols = Array.from(
-        new Set([
-          'SPY',
-          'BTC-USD',
-          ...openSymbols,
-          ...(scanRes.items || []).slice(0, 12).map((i: any) => i.symbol),
-        ])
-      );
-      const liveExternalBars = marketData.isLiveEnabled()
-        ? await marketData.fetchBatchBars(cycleSymbols, 260)
-        : undefined;
+      // Reuse live bars already fetched in scanMarketWithBars; load persisted DB bars for any extra top scan items
+      let liveExternalBars = scanExternalBars;
+      if (marketData.isLiveEnabled()) {
+        const storedExtra = marketData.getStoredRealBarsBatch(
+          Array.from(new Set(['SPY', 'BTC-USD', ...openSymbols, ...(scanRes.items || []).slice(0, 12).map((i: any) => i.symbol)])),
+          '1D',
+          300
+        );
+        const mergedBars: Record<string, any[]> = { ...storedExtra, ...(scanExternalBars || {}) };
+        if (Object.keys(mergedBars).length > 0) {
+          liveExternalBars = mergedBars;
+        }
+      }
 
       const evalRes = await pythonEngine.call<{ signals: any[] }>('evaluate_strategies', {
         strategies,
+        symbols: Array.from(new Set([...openSymbols, ...(scanRes.items || []).slice(0, 20).map((i: any) => i.symbol)])),
         openSymbols,
         externalBars: liveExternalBars,
         tickOffset: marketData.advanceDemoTick() * 0.25,
@@ -819,22 +874,34 @@ class AutomatedBotEngine {
       const avoidSet = new Set(styleParams.avoidSymbols.map((s) => s.toUpperCase()));
       const preferSet = new Set(styleParams.preferredSymbols.map((s) => s.toUpperCase()));
 
-      // Normalize BUY stops/targets to the active trading style so Scalping/Day Trading always locks small quick profits
+      // Normalize Python confidence (0-1 -> 0-100) across all styles and calibrate BUY TP/SL for Scalping/Day Trading
       const strategySignals = (evalRes.signals || [])
         .filter((s: any) => !(s.action === 'BUY' && avoidSet.has(String(s.symbol || '').toUpperCase())))
         .map((s: any) => {
+          const rawConf = Number(s.confidence ?? 0.6);
+          const normConf = rawConf > 0 && rawConf <= 1 ? Math.round(rawConf * 100) : Math.round(rawConf);
+          const prefBoost = preferSet.has(String(s.symbol || '').toUpperCase()) ? 6 : 0;
+          const isSim = s.isSimulated !== undefined ? Boolean(s.isSimulated) : !Boolean(liveExternalBars?.[s.symbol]?.length);
+          const baseConf = Math.min(95, Math.max(40, normConf + prefBoost));
+
           if (s.action === 'BUY' && (activeStyle === 'SCALPING' || activeStyle === 'DAY_TRADING')) {
             const px = Number(s.price || 0);
-            const prefBoost = preferSet.has(String(s.symbol || '').toUpperCase()) ? 6 : 0;
             return {
               ...s,
-              confidence: Math.min(95, Number(s.confidence || 60) + prefBoost),
+              confidence: baseConf,
+              isSimulated: isSim,
+              dataSource: isSim ? 'demo_sim' : 'live_api',
               stopLoss: Number((px * (1 - styleParams.stopLossPct / 100)).toFixed(4)),
               takeProfit: Number((px * (1 + styleParams.takeProfitPct / 100)).toFixed(4)),
               reason: `${s.reason} [${styleLabel} TP +${styleParams.takeProfitPct}% / SL -${styleParams.stopLossPct}% / max ${styleParams.maxHoldMinutes}m]`,
             };
           }
-          return s;
+          return {
+            ...s,
+            confidence: baseConf,
+            isSimulated: isSim,
+            dataSource: isSim ? 'demo_sim' : 'live_api',
+          };
         });
 
       const existingSigSymbols = new Set<string>(strategySignals.map((s: any) => String(s.symbol || '').toUpperCase()));
@@ -846,9 +913,11 @@ class AutomatedBotEngine {
         styleParams,
       });
 
-      const signals = [...strategySignals, ...intradaySignals].sort(
-        (a: any, b: any) => Number(b.confidence || 0) - Number(a.confidence || 0)
-      );
+      const signals = [...strategySignals, ...intradaySignals].sort((a: any, b: any) => {
+        // Prioritize actionable SELL exits first, then live-data signals / confidence
+        if (a.action !== b.action) return a.action === 'SELL' ? -1 : 1;
+        return Number(b.confidence || 0) - Number(a.confidence || 0);
+      });
       signalsCount = signals.length;
 
       // 4. Evaluate Market Regime (SPY equities/ETF benchmark & BTC-USD crypto benchmark)
@@ -907,13 +976,16 @@ class AutomatedBotEngine {
       const dailyPerfStart = getDailyBudgetPerformance(styleCfg.capitalBudgetUsd);
       let entriesToday = dailyPerfStart.today.botEntriesToday;
 
-      // 6. Process top candidate signals (bounded by style maxOrdersPerCycle, maxTradesPerDay, and $2,000 budget cap)
-      const cycleDataSource: 'live_api' | 'demo_sim' = marketData.isLiveEnabled() ? 'live_api' : 'demo_sim';
-      for (const sig of signals.slice(0, 6)) {
+      // 6. Process top candidate signals (try up to 18 ranked candidates so early vetoes don't block valid trades)
+      let excessLogged = 0;
+      for (const sig of signals.slice(0, 18)) {
         const isCrypto = sig.assetClass === 'crypto' || String(sig.symbol || '').includes('-USD');
         const stratObj = stratMetaById.get(sig.strategyId);
         const sigRegime = isCrypto ? cryptoRegime : eqRegime;
         const regimeLabel = sigRegime?.regime || 'UNKNOWN';
+        const sigIsSimulated = sig.isSimulated !== undefined ? Boolean(sig.isSimulated) : !Boolean(liveExternalBars?.[sig.symbol]?.length);
+        const sigDataSource: 'live_api' | 'demo_sim' =
+          !sigIsSimulated && Boolean(liveExternalBars?.[sig.symbol]?.length) ? 'live_api' : 'demo_sim';
         const sigFeatures = await extractSignalFeatures({
           symbol: sig.symbol,
           timeframe: stratObj?.timeframe || '1D',
@@ -929,7 +1001,7 @@ class AutomatedBotEngine {
                 entryPrice: sig.price,
                 stopLoss: sig.stopLoss,
                 takeProfit: sig.takeProfit,
-                dataSource: cycleDataSource,
+                dataSource: sigDataSource,
               })
             : null;
 
@@ -943,7 +1015,7 @@ class AutomatedBotEngine {
             regime: regimeLabel,
             sector: sig.sector,
             assetClass: sig.assetClass,
-            dataSource: cycleDataSource,
+            dataSource: sigDataSource,
             entryPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -954,10 +1026,14 @@ class AutomatedBotEngine {
             metaPrediction: metaPred,
             finalActionStatus: 'SKIPPED',
           });
+          excessLogged++;
+          if (excessLogged >= 2) break;
           continue;
         }
 
         if (sig.action === 'BUY' && entriesToday >= styleParams.maxTradesPerDay) {
+          diag.dailyCapReached = true;
+          pushDiagReason(`Daily trade limit reached (${entriesToday}/${styleParams.maxTradesPerDay})`);
           recordSignalDatasetEntry({
             symbol: sig.symbol,
             timeframe: stratObj?.timeframe || '1D',
@@ -967,7 +1043,7 @@ class AutomatedBotEngine {
             regime: regimeLabel,
             sector: sig.sector,
             assetClass: sig.assetClass,
-            dataSource: cycleDataSource,
+            dataSource: sigDataSource,
             entryPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -984,11 +1060,12 @@ class AutomatedBotEngine {
             `Daily trade cap reached (${entriesToday}/${styleParams.maxTradesPerDay}) in ${styleLabel} mode`,
             'Monitoring open positions only until next UTC session.'
           );
-          continue;
+          break;
         }
 
         // Skip if US equity EOD flatten window is active in intraday mode
         if (sig.action === 'BUY' && styleParams.flattenEndOfDay && !isCrypto && isUsEquityEodWindow(new Date())) {
+          pushDiagReason('US equity EOD flatten window active');
           recordSignalDatasetEntry({
             symbol: sig.symbol,
             timeframe: stratObj?.timeframe || '1D',
@@ -998,7 +1075,7 @@ class AutomatedBotEngine {
             regime: regimeLabel,
             sector: sig.sector,
             assetClass: sig.assetClass,
-            dataSource: cycleDataSource,
+            dataSource: sigDataSource,
             entryPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -1023,7 +1100,7 @@ class AutomatedBotEngine {
             regime: regimeLabel,
             sector: sig.sector,
             assetClass: sig.assetClass,
-            dataSource: cycleDataSource,
+            dataSource: sigDataSource,
             entryPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -1043,6 +1120,8 @@ class AutomatedBotEngine {
 
         if (sig.action === 'BUY' && stratObj && (stratObj.revalidationRequired || stratObj.driftState === 'SUSPENDED' || stratObj.driftState === 'DEGRADED')) {
           vetoedCount++;
+          diag.vetoedDrift++;
+          pushDiagReason(`DriftGuard blocked ${sig.strategyName} (${stratObj.driftState})`);
           recordSignalDatasetEntry({
             symbol: sig.symbol,
             timeframe: stratObj?.timeframe || '1D',
@@ -1052,7 +1131,7 @@ class AutomatedBotEngine {
             regime: regimeLabel,
             sector: sig.sector,
             assetClass: sig.assetClass,
-            dataSource: cycleDataSource,
+            dataSource: sigDataSource,
             entryPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -1076,6 +1155,8 @@ class AutomatedBotEngine {
           const isRiskOff = sigRegime?.riskEnvironment === 'RISK_OFF' || sigRegime?.regime === 'HIGH_VOLATILITY_BEAR';
           if (isRiskOff) {
             vetoedCount++;
+            diag.vetoedRegime++;
+            pushDiagReason(`Regime ${regimeLabel} is RISK_OFF for ${sig.symbol}`);
             recordSignalDatasetEntry({
               symbol: sig.symbol,
               timeframe: stratObj?.timeframe || '1D',
@@ -1085,7 +1166,7 @@ class AutomatedBotEngine {
               regime: regimeLabel,
               sector: sig.sector,
               assetClass: sig.assetClass,
-              dataSource: cycleDataSource,
+              dataSource: sigDataSource,
               entryPrice: sig.price,
               stopLoss: sig.stopLoss,
               takeProfit: sig.takeProfit,
@@ -1110,6 +1191,8 @@ class AutomatedBotEngine {
             const unsuitableList: string[] = sigRegime?.unsuitableStrategies || [];
             if (sKey && unsuitableList.includes(sKey)) {
               vetoedCount++;
+              diag.vetoedRegime++;
+              pushDiagReason(`Regime ${regimeLabel} unsuitable for ${sig.strategyName}`);
               recordSignalDatasetEntry({
                 symbol: sig.symbol,
                 timeframe: stratObj?.timeframe || '1D',
@@ -1119,7 +1202,7 @@ class AutomatedBotEngine {
                 regime: regimeLabel,
                 sector: sig.sector,
                 assetClass: sig.assetClass,
-                dataSource: cycleDataSource,
+                dataSource: sigDataSource,
                 entryPrice: sig.price,
                 stopLoss: sig.stopLoss,
                 takeProfit: sig.takeProfit,
@@ -1144,6 +1227,8 @@ class AutomatedBotEngine {
         // ACTIVE Meta-Model threshold filter (shadow mode logs predictions without blocking baseline)
         if (sig.action === 'BUY' && metaPred?.mode === 'ACTIVE' && metaPred.shouldFilterOut) {
           vetoedCount++;
+          diag.vetoedMeta++;
+          pushDiagReason(`Meta-model filtered ${sig.symbol} (P=${((metaPred.calibratedProb || 0) * 100).toFixed(0)}%)`);
           recordSignalDatasetEntry({
             symbol: sig.symbol,
             timeframe: stratObj?.timeframe || '1D',
@@ -1153,7 +1238,7 @@ class AutomatedBotEngine {
             regime: regimeLabel,
             sector: sig.sector,
             assetClass: sig.assetClass,
-            dataSource: cycleDataSource,
+            dataSource: sigDataSource,
             entryPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -1190,7 +1275,7 @@ class AutomatedBotEngine {
               regime: regimeLabel,
               sector: sig.sector,
               assetClass: sig.assetClass,
-              dataSource: cycleDataSource,
+              dataSource: sigDataSource,
               entryPrice: sig.price,
               stopLoss: sig.stopLoss,
               takeProfit: sig.takeProfit,
@@ -1211,6 +1296,8 @@ class AutomatedBotEngine {
             cashBalance: freshAccount.cashBalance,
           });
           if (alloc.slotBudgetUsd < MIN_SLOT_BUDGET_USD) {
+            diag.skippedBudget++;
+            pushDiagReason(alloc.reason || 'Active capital budget full');
             recordSignalDatasetEntry({
               symbol: sig.symbol,
               timeframe: stratObj?.timeframe || '1D',
@@ -1220,7 +1307,7 @@ class AutomatedBotEngine {
               regime: regimeLabel,
               sector: sig.sector,
               assetClass: sig.assetClass,
-              dataSource: cycleDataSource,
+              dataSource: sigDataSource,
               entryPrice: sig.price,
               stopLoss: sig.stopLoss,
               takeProfit: sig.takeProfit,
@@ -1329,7 +1416,6 @@ class AutomatedBotEngine {
             : Number(riskCheck.adjustedQty || 0);
 
         const sigId = randomUUID();
-        const sigDataSource = cycleDataSource;
         const activeChallengerForSig = sig.action === 'BUY' ? activeChallengers.get(sig.strategyId) || null : null;
         const riskNotesText = (riskCheck.violations || []).concat(riskCheck.warnings || []).join(' | ');
         db.prepare(`
@@ -1355,7 +1441,9 @@ class AutomatedBotEngine {
 
         if (!riskCheck.approved) {
           vetoedCount++;
+          diag.vetoedRisk++;
           const detail = (riskCheck.violations || []).join('; ');
+          pushDiagReason(detail || `Risk engine vetoed ${sig.symbol}`);
           recordSignalDatasetEntry({
             signalId: sigId,
             symbol: sig.symbol,
@@ -1384,6 +1472,7 @@ class AutomatedBotEngine {
         }
 
         if (!tradingCfg.paperAutoExecute || cappedQty <= 0) {
+          pushDiagReason(!tradingCfg.paperAutoExecute ? 'Paper auto-execute disabled in settings' : `Risk-capped qty is 0 for ${sig.symbol}`);
           recordSignalDatasetEntry({
             signalId: sigId,
             symbol: sig.symbol,
@@ -1411,6 +1500,8 @@ class AutomatedBotEngine {
         const ctrl = getSystemControlState();
         if (sig.action === 'BUY' && (ctrl.newEntriesBlocked || ctrl.responseLevel === 'HARD_STOP')) {
           vetoedCount++;
+          diag.skippedSystem++;
+          pushDiagReason(`System control (${ctrl.responseLevel}): ${ctrl.blockReason || 'New entries paused'}`);
           recordSignalDatasetEntry({
             signalId: sigId,
             symbol: sig.symbol,
@@ -1511,6 +1602,8 @@ class AutomatedBotEngine {
 
             if (aiReview.verdict === 'VETO' || clampedAiMult <= 0) {
               vetoedCount++;
+              diag.vetoedAi++;
+              pushDiagReason(`Gemini VETO on ${sig.symbol}: ${aiReview.thesis}`);
               recordSignalDatasetEntry({
                 signalId: sigId,
                 symbol: sig.symbol,
@@ -1590,10 +1683,11 @@ class AutomatedBotEngine {
             side: sig.action,
             orderType: 'MARKET',
             qty: aiReviewedQty,
+            allowFractional: true,
             signalPrice: sig.price,
           },
           market: { price: sig.price, volume: sig.indicators?.volume || 2_500_000, assetClass: sig.assetClass },
-          config: { feeBps: tradingCfg.feeBps ?? 5, slippageBps: tradingCfg.slippageBps ?? 5 },
+          config: { feeBps: tradingCfg.feeBps ?? 5, slippageBps: tradingCfg.slippageBps ?? 5, allowFractional: true },
         });
 
         const execSimId = randomUUID();
@@ -1626,6 +1720,8 @@ class AutomatedBotEngine {
 
         if (simExec.status === 'REJECTED' || simExec.filledQty <= 0) {
           vetoedCount++;
+          diag.rejectedExec++;
+          pushDiagReason(simExec.rejectionReason || `Execution rejected ${sig.symbol}`);
           recordSignalDatasetEntry({
             signalId: sigId,
             symbol: sig.symbol,
@@ -1809,6 +1905,25 @@ class AutomatedBotEngine {
 
       const finishedAt = new Date().toISOString();
       const nextScanAt = this.timer ? new Date(Date.now() + intervalSec * 1000).toISOString() : null;
+      const topReason = entriesPlacedThisCycle > 0 ? null : diag.reasons[0] || (signalsCount === 0 ? 'No setups cleared min opportunity score' : null);
+
+      this.lastRunDiagnostics = {
+        finishedAt,
+        scannedCount,
+        candidatesTotal: signalsCount,
+        entriesPlaced: entriesPlacedThisCycle,
+        exitsPlaced: exitsCount,
+        vetoedRisk: diag.vetoedRisk,
+        vetoedAi: diag.vetoedAi,
+        vetoedRegime: diag.vetoedRegime,
+        vetoedDrift: diag.vetoedDrift,
+        vetoedMeta: diag.vetoedMeta,
+        skippedBudget: diag.skippedBudget,
+        skippedSystem: diag.skippedSystem,
+        rejectedExec: diag.rejectedExec,
+        dailyCapReached: diag.dailyCapReached,
+        topReason,
+      };
 
       db.prepare(`
         INSERT INTO bot_runs (id, started_at, finished_at, status, scanned_count, signals_count, orders_placed, vetoed_count, summary)
@@ -1821,7 +1936,7 @@ class AutomatedBotEngine {
         signalsCount,
         ordersPlaced,
         vetoedCount,
-        `[${styleLabel}] Scanned ${scannedCount} assets, ${signalsCount} candidates, ${entriesPlacedThisCycle} entries, ${exitsCount} exits, ${vetoedCount} vetoes.`
+        `[${styleLabel}] Scanned ${scannedCount} assets, ${signalsCount} candidates, ${entriesPlacedThisCycle} entries, ${exitsCount} exits, ${vetoedCount} vetoes.${topReason ? ` (${topReason})` : ''}`
       );
 
       // Update today's snapshot
@@ -1834,26 +1949,32 @@ class AutomatedBotEngine {
 
       const postPerf = getDailyBudgetPerformance(styleCfg.capitalBudgetUsd);
       if (this.timer) {
+        const statusTarget: BotStateStatus = postAcct.positions.length > 0 ? 'MANAGING_POSITION' : 'SCANNING';
+        const activitySuffix =
+          entriesPlacedThisCycle === 0 && postAcct.positions.length === 0 && topReason
+            ? ` · Hold: ${topReason}`
+            : '';
         this.setState(
-          postAcct.positions.length > 0 ? 'MANAGING_POSITION' : 'SCANNING',
-          `[${styleLabel}] $${postPerf.deployedUsd.toFixed(0)}/$${styleCfg.capitalBudgetUsd} deployed · Today ${postPerf.today.netPnl >= 0 ? '+' : ''}$${postPerf.today.netPnl.toFixed(2)} (${postPerf.today.roiOnBudgetPct >= 0 ? '+' : ''}${postPerf.today.roiOnBudgetPct}%) · Next scan in ${intervalSec}s`,
+          statusTarget,
+          `[${styleLabel}] $${postPerf.deployedUsd.toFixed(0)}/$${styleCfg.capitalBudgetUsd} deployed · Today ${postPerf.today.netPnl >= 0 ? '+' : ''}$${postPerf.today.netPnl.toFixed(2)} (${postPerf.today.roiOnBudgetPct >= 0 ? '+' : ''}${postPerf.today.roiOnBudgetPct}%)${activitySuffix} · Next scan in ${intervalSec}s`,
           { lastScanAt: finishedAt, nextScanAt }
         );
       } else {
         this.setState(
           'STOPPED',
-          `[${styleLabel}] Manual scan complete (${signalsCount} candidates, ${ordersPlaced} fills, ${exitsCount} exits).`,
+          `[${styleLabel}] Manual scan complete (${signalsCount} candidates, ${ordersPlaced} fills, ${exitsCount} exits)${topReason ? ` — ${topReason}` : ''}.`,
           { lastScanAt: finishedAt, nextScanAt: null }
         );
       }
 
       this.broadcaster('market:update', {
         account: postAcct,
-        scanSummary: { scannedCount, signalsCount, ordersPlaced, exitsCount, vetoedCount, style: activeStyle, timestamp: finishedAt },
+        scanSummary: { scannedCount, signalsCount, ordersPlaced, exitsCount, vetoedCount, style: activeStyle, topReason, timestamp: finishedAt },
       });
     } catch (err: any) {
-      addSystemLog('ERROR', 'BotEngine', 'Bot cycle encountered error', err.message);
-      this.setState('ERROR', `Error: ${err.message}`, { errorCountInc: true });
+      this.lastCycleError = err?.message || String(err);
+      addSystemLog('ERROR', 'BotEngine', 'Bot cycle encountered error', this.lastCycleError ?? undefined);
+      this.setState('ERROR', `Error: ${this.lastCycleError}`, { errorCountInc: true });
     } finally {
       this.isCycleRunning = false;
     }
