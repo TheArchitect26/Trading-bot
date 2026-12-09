@@ -153,7 +153,7 @@ export default function App() {
                 setDataMode(msg.payload.marketData.mode);
               }
               setLiveRefreshTick((t) => t + 1);
-            } else if (msg.event === 'market:update' || msg.event === 'training:update' || msg.event === 'brain:update') {
+            } else if (msg.event === 'market:update' || msg.event === 'brain:update') {
               setLiveRefreshTick((t) => t + 1);
             } else if (msg.event === 'notification:new') {
               setUnreadAlerts((c) => c + 1);

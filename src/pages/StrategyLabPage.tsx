@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Save, Plus, History, PlayCircle, Shield, Activity, RefreshCw, Cpu, Zap, Play } from 'lucide-react';
+import { Save, Plus, History, PlayCircle, Shield, Activity, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { cn, formatCurrency } from '../lib/format';
 
@@ -14,8 +14,6 @@ export const StrategyLabPage: React.FC<StrategyLabPageProps> = ({
 }) => {
   const [strategies, setStrategies] = useState<any[]>([]);
   const [healthList, setHealthList] = useState<any[]>([]);
-  const [training, setTraining] = useState<any>(null);
-  const [trainerBusy, setTrainerBusy] = useState(false);
   const [revalidating, setRevalidating] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState('');
   const [paramDraft, setParamDraft] = useState<Record<string, any>>({});
@@ -33,15 +31,13 @@ export const StrategyLabPage: React.FC<StrategyLabPageProps> = ({
   });
 
   const load = async () => {
-    const [res, healthRes, trRes] = await Promise.all([
+    const [res, healthRes] = await Promise.all([
       apiFetch('/api/strategies'),
       apiFetch('/api/strategies/health').catch(() => ({ strategies: [] })),
-      apiFetch('/api/training/status').catch(() => null),
     ]);
     const list = res.strategies || [];
     setStrategies(list);
     setHealthList(healthRes.strategies || []);
-    if (trRes) setTraining(trRes);
     if (list.length > 0 && (!selectedId || !list.some((s: any) => s.id === selectedId))) {
       setSelectedId(list[0].id);
       setParamDraft(list[0].parameters || {});
@@ -126,86 +122,8 @@ export const StrategyLabPage: React.FC<StrategyLabPageProps> = ({
     setSelectedId(res.id);
   };
 
-  const handleQuickTrain = async (mode: 'start' | 'epoch-now') => {
-    setTrainerBusy(true);
-    setMsg('');
-    try {
-      const res = await apiFetch(`/api/training/${mode}`, {
-        method: 'POST',
-        body:
-          mode === 'start'
-            ? JSON.stringify({ durationDays: 7, intervalMinutes: 5, autoPromote: true, runPaperBot: true })
-            : undefined,
-      });
-      setTraining(res);
-      await load();
-      setMsg(
-        mode === 'start'
-          ? 'Started 7-day autonomous walk-forward self-training campaign.'
-          : 'Completed manual self-training epoch across candidate variants.'
-      );
-    } catch (err: any) {
-      setMsg(err.message || 'Auto-trainer action failed');
-    } finally {
-      setTrainerBusy(false);
-    }
-  };
-
-  const tSess = training?.session;
-
   return (
     <div className="space-y-4">
-      {/* Compact Autonomous Self-Training Status Bar */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800/90 bg-white dark:bg-[#0F1623] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start sm:items-center gap-2.5 text-xs">
-          <Cpu className="w-4 h-4 text-sky-500 shrink-0 mt-0.5 sm:mt-0" />
-          <div>
-            <span className="font-semibold text-slate-900 dark:text-white">
-              Autonomous Self-Trainer:{' '}
-            </span>
-            <span
-              className={cn(
-                'font-mono font-bold',
-                tSess?.status === 'RUNNING'
-                  ? 'text-emerald-500'
-                  : tSess?.status === 'PAUSED'
-                  ? 'text-amber-500'
-                  : 'text-slate-500'
-              )}
-            >
-              {tSess?.status || 'IDLE'}
-            </span>
-            {tSess && (
-              <span className="text-slate-500 dark:text-slate-400 ml-2">
-                · {tSess.epochsCompleted} epochs · {tSess.promotionsCount} upgrades ({tSess.progressPct}%)
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {tSess?.status === 'RUNNING' ? (
-            <button
-              type="button"
-              disabled={trainerBusy || Boolean(training?.isEpochRunning)}
-              onClick={() => handleQuickTrain('epoch-now')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-500 hover:bg-sky-500/20 disabled:opacity-50"
-            >
-              <Zap className="w-3.5 h-3.5" />
-              Run Epoch Now
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={trainerBusy}
-              onClick={() => handleQuickTrain('start')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-500 hover:bg-emerald-500/20 disabled:opacity-50"
-            >
-              <Play className="w-3.5 h-3.5" />
-              Start 7-Day Auto-Train
-            </button>
-          )}
-        </div>
-      </div>
 
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">

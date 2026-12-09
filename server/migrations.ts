@@ -543,6 +543,63 @@ export const MIGRATIONS: MigrationDef[] = [
       `).run(now);
     },
   },
+  {
+    version: 12,
+    name: 'v12_trading_styles_and_learning',
+    up: (db) => {
+      const now = new Date().toISOString();
+
+      // Shut down any lingering 7-day training sessions permanently
+      try {
+        db.prepare(`
+          UPDATE training_sessions
+          SET status = 'STOPPED',
+              summary = 'Replaced by live demo-account AI learning',
+              updated_at = ?
+          WHERE status IN ('RUNNING', 'PAUSED', 'QUEUED')
+        `).run(now);
+      } catch {
+        // Table may not exist on isolated schemas
+      }
+
+      // Persisted Gemini live paper-trade learning memory
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_learning_memory (
+          id TEXT PRIMARY KEY,
+          trading_style TEXT NOT NULL DEFAULT 'DAY_TRADING',
+          category TEXT NOT NULL DEFAULT 'ENTRY',
+          symbol TEXT,
+          lesson TEXT NOT NULL,
+          confidence_pct INTEGER NOT NULL DEFAULT 70,
+          trades_analyzed INTEGER NOT NULL DEFAULT 0,
+          applied_changes_json TEXT,
+          active INTEGER NOT NULL DEFAULT 1,
+          model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_learning_created ON ai_learning_memory(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_learning_style_active ON ai_learning_memory(trading_style, active);
+      `);
+
+      // Safe idempotent ALTER TABLE helper
+      const ensureColumn = (table: string, col: string, ddl: string) => {
+        const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === col)) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+        }
+      };
+
+      ensureColumn('positions', 'trading_style', `TEXT NOT NULL DEFAULT 'DAY_TRADING'`);
+      ensureColumn('positions', 'high_water_price', `REAL`);
+      ensureColumn('positions', 'trailing_stop_pct', `REAL`);
+      ensureColumn('positions', 'max_hold_minutes', `INTEGER NOT NULL DEFAULT 180`);
+
+      ensureColumn('trades', 'trading_style', `TEXT NOT NULL DEFAULT 'DAY_TRADING'`);
+      ensureColumn('trades', 'allocated_usd', `REAL NOT NULL DEFAULT 0`);
+      ensureColumn('trades', 'hold_minutes', `REAL NOT NULL DEFAULT 0`);
+      ensureColumn('trades', 'exit_category', `TEXT NOT NULL DEFAULT 'MANUAL'`);
+    },
+  },
 ];
 
 export function runMigrations(db: Database.Database): Array<{ version: number; name: string; appliedAt: string }> {

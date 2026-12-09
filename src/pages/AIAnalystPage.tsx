@@ -225,7 +225,7 @@ export const AIAnalystPage: React.FC = () => {
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5">
             <Shield className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            Pre-trade signal gating + 7-day walk-forward hypothesis tuning · Deterministic Python Risk Engine holds final hard authority
+            Pre-trade signal gating + continuous live demo-trade learning · Deterministic Python Risk Engine &amp; capital cap hold final authority
           </p>
         </div>
 
@@ -275,7 +275,7 @@ export const AIAnalystPage: React.FC = () => {
                   Autonomous AI Co-Pilot Controls
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  {brain?.authorityNotice || 'Reviews BUY signals (approve, scale down, or veto) and guides 7-day walk-forward optimization.'}
+                  {brain?.authorityNotice || 'Reviews BUY signals (approve, scale down, or veto) and learns continuously from closed demo trades.'}
                 </p>
               </div>
               <button
@@ -295,7 +295,7 @@ export const AIAnalystPage: React.FC = () => {
               <label className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 flex items-center justify-between gap-2 cursor-pointer">
                 <div>
                   <div className="font-semibold text-slate-900 dark:text-white">Master AI Brain Switch</div>
-                  <div className="text-[11px] text-slate-500">Connect Gemini to live bot &amp; trainer</div>
+                  <div className="text-[11px] text-slate-500">Connect Gemini to live bot &amp; learning</div>
                 </div>
                 <input
                   type="checkbox"
@@ -320,13 +320,13 @@ export const AIAnalystPage: React.FC = () => {
 
               <label className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 flex items-center justify-between gap-2 cursor-pointer">
                 <div>
-                  <div className="font-semibold text-slate-900 dark:text-white">7-Day Trainer Guidance</div>
-                  <div className="text-[11px] text-slate-500">Propose walk-forward parameter variants</div>
+                  <div className="font-semibold text-slate-900 dark:text-white">Live Trade Learning</div>
+                  <div className="text-[11px] text-slate-500">Extract rules &amp; tune active style after closes</div>
                 </div>
                 <input
                   type="checkbox"
-                  checked={Boolean(brain?.config?.trainingGuidanceEnabled)}
-                  onChange={(e) => handleToggleBrain({ trainingGuidanceEnabled: e.target.checked })}
+                  checked={Boolean(brain?.config?.learningEnabled ?? brain?.config?.trainingGuidanceEnabled)}
+                  onChange={(e) => handleToggleBrain({ learningEnabled: e.target.checked })}
                   className="h-4 w-4 accent-sky-500"
                 />
               </label>
@@ -346,8 +346,8 @@ export const AIAnalystPage: React.FC = () => {
                 <div className="text-sm font-bold text-red-500">{brain?.stats?.vetoes ?? 0}</div>
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-2.5">
-                <div className="text-[11px] text-slate-500 font-sans">Training Proposals</div>
-                <div className="text-sm font-bold text-sky-500">{brain?.stats?.directives ?? 0}</div>
+                <div className="text-[11px] text-slate-500 font-sans">Active Lessons</div>
+                <div className="text-sm font-bold text-sky-500">{brain?.learning?.activeLessons ?? 0}</div>
               </div>
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-2.5">
                 <div className="text-[11px] text-slate-500 font-sans">Live Pulses</div>
@@ -362,7 +362,7 @@ export const AIAnalystPage: React.FC = () => {
             </h3>
             {(brain?.decisions || []).length === 0 ? (
               <div className="py-8 text-center text-xs text-slate-500">
-                No AI Brain decisions logged yet. Click <strong>Run Live Brain Pulse</strong>, start the Paper Bot, or launch 7-Day Auto-Training.
+                No AI Brain decisions logged yet. Click <strong>Run Live Brain Pulse</strong> or start the Paper Bot to begin live learning on your demo account.
               </div>
             ) : (
               <div className="space-y-2.5 max-h-[28rem] overflow-y-auto text-xs">

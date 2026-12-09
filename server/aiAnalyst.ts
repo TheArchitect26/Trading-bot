@@ -5,7 +5,8 @@ import { marketData } from './providers/marketData';
 import { botEngine } from './botEngine';
 import { pythonEngine } from './pythonBridge';
 import { checkUpcomingCatalysts } from './researchService';
-import { getGeminiApiKey, isGeminiConfigured } from './aiBrain';
+import { aiBrain, getGeminiApiKey, isGeminiConfigured } from './aiBrain';
+import { getBotStyleConfig, getDailyBudgetPerformance } from './tradingStyles';
 
 export type AIResearchRole = 'MARKET ANALYST' | 'STRATEGY RESEARCHER' | 'RISK OFFICER' | 'PERFORMANCE REVIEWER';
 
@@ -106,7 +107,7 @@ const TOOL_DECLARATIONS: FunctionDeclaration[] = [
   },
   {
     name: 'get_training_and_brain_status',
-    description: 'Read-only: Fetch 7-day autonomous self-training campaign progress, recent AI Brain signal/epoch decisions, and live external API connection statuses.',
+    description: 'Read-only: Fetch active trading style (Scalping / Day Trading / Long Holding), $2,000 budget daily profit scorecard, Gemini AI Brain learned lessons & recent decisions, and live external API connection statuses.',
     parameters: { type: Type.OBJECT, properties: {} },
   },
 ];
@@ -185,15 +186,32 @@ export async function executeReadOnlyResearchTool(name: string, args: Record<str
     return { events, hypotheses, executionSimCount: execCount };
   }
   if (name === 'get_training_and_brain_status') {
-    const session = db.prepare(`SELECT status, duration_days, interval_minutes, epochs_completed, promotions_count, started_at, target_end_at, summary FROM training_sessions ORDER BY started_at DESC LIMIT 1`).get() || null;
-    const recentEpochs = db.prepare(`SELECT epoch_num, strategy_name, regime_context, incumbent_score, candidate_score, verdict, promoted, created_at FROM training_iterations ORDER BY created_at DESC LIMIT 6`).all();
-    const recentDecisions = db.prepare(`SELECT source, symbol, strategy_name, ai_verdict, confidence_pct, size_multiplier, thesis, created_at FROM ai_brain_decisions ORDER BY created_at DESC LIMIT 8`).all();
+    const styleConfig = getBotStyleConfig();
+    const dailyPerformance = getDailyBudgetPerformance();
+    const activeLessons = aiBrain.getLearningMemory({ activeOnly: true, limit: 12 });
+    const recentDecisions = db
+      .prepare(`SELECT source, symbol, strategy_name, ai_verdict, confidence_pct, size_multiplier, thesis, created_at FROM ai_brain_decisions ORDER BY created_at DESC LIMIT 10`)
+      .all();
     const connections = db.prepare(`SELECT provider, mode, enabled, status, last_checked_at, last_error FROM broker_connections`).all();
     return {
       marketData: marketData.getStatus(),
       connections,
-      trainingSession: session,
-      recentEpochs,
+      tradingStyleConfig: {
+        activeStyle: styleConfig.activeStyle,
+        capitalBudgetUsd: styleConfig.capitalBudgetUsd,
+        allocationScope: styleConfig.allocationScope,
+        autoAdaptEnabled: styleConfig.autoAdaptEnabled,
+        learnEveryNTrades: styleConfig.learnEveryNTrades,
+        activeParams: styleConfig.styles[styleConfig.activeStyle],
+      },
+      dailyPerformance: {
+        date: dailyPerformance.date,
+        deployedUsd: dailyPerformance.deployedUsd,
+        remainingBudgetUsd: dailyPerformance.remainingBudgetUsd,
+        today: dailyPerformance.today,
+        allTime: dailyPerformance.allTime,
+      },
+      activeLearnedLessons: activeLessons,
       recentBrainDecisions: recentDecisions,
     };
   }

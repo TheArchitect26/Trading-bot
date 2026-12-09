@@ -167,9 +167,10 @@ def evaluate_trade_risk(
         warnings.append(f"High correlation ({cand_corr:.2f}) with existing holdings; position size scaled to 65%.")
 
     safe_max_qty = max(0.0, min(max_qty_by_risk, max_qty_by_cap) * corr_multiplier)
-    # Round nicely for stocks/ETFs vs fractional for crypto
+    # Round nicely for stocks/ETFs vs fractional for crypto or fractional-enabled paper slots
     is_crypto = asset_meta.get("assetClass") == "crypto" or "-USD" in symbol
-    if is_crypto:
+    allow_fractional = bool(order.get("allowFractional") or cfg.get("allowFractional"))
+    if is_crypto or allow_fractional:
         safe_max_qty = round(safe_max_qty, 4)
         requested_qty = round(qty, 4) if qty > 0 else safe_max_qty
     else:

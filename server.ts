@@ -21,7 +21,15 @@ import { pythonEngine } from './server/pythonBridge';
 import { marketData } from './server/providers/marketData';
 import { brokerService } from './server/providers/brokers';
 import { botEngine } from './server/botEngine';
-import { trainingEngine } from './server/trainingEngine';
+import {
+  getBotStyleConfig,
+  getDailyBudgetPerformance,
+  isValidTradingStyle,
+  resetStylePreset,
+  STYLE_PRESETS,
+  updateBotStyleConfig,
+  type TradingStyle,
+} from './server/tradingStyles';
 import { setNotificationBroadcaster } from './server/providers/notifications';
 import {
   AIResearchRole,
@@ -313,9 +321,8 @@ async function bootstrap() {
   };
 
   botEngine.setBroadcaster(broadcast);
-  botEngine.setOnKillSwitch(() => trainingEngine.pauseForKillSwitch());
-  trainingEngine.setBroadcaster(broadcast);
   aiBrain.setBroadcaster(broadcast);
+  aiBrain.setOnStyleAdapted(() => botEngine.broadcastState());
   setNotificationBroadcaster((notif) => broadcast('notification:new', notif));
 
   wss.on('connection', (ws) => {
@@ -325,7 +332,6 @@ async function bootstrap() {
         payload: {
           bot: botEngine.getState(),
           marketData: marketData.getStatus(),
-          training: trainingEngine.getStatus(),
           brain: aiBrain.getStatus(),
         },
       })
@@ -401,8 +407,7 @@ async function bootstrap() {
     return results;
   }
 
-  // Auto-resume any active 7-day training session or active bot state across server restarts
-  await trainingEngine.resumeOnBoot();
+  // Auto-resume active automated paper bot across server restarts
   botEngine.resumeOnBoot();
 
   // Non-blocking boot auto-connect for any configured API Secrets
@@ -1228,52 +1233,89 @@ async function bootstrap() {
     res.json(await botEngine.emergencyKillSwitch());
   });
 
-  // ---------------- AUTONOMOUS 7-DAY SELF-TRAINING ENGINE ----------------
-  app.get('/api/training/status', (_req, res) => {
-    res.json(trainingEngine.getStatus());
+  // ---------------- TRADING STYLES, $2,000 BUDGET CAP & DAILY PROFIT SCORECARD ----------------
+  app.get('/api/bot/style', (_req, res) => {
+    const config = getBotStyleConfig();
+    res.json({
+      config,
+      presets: STYLE_PRESETS,
+      dailyPerformance: getDailyBudgetPerformance(config.capitalBudgetUsd),
+    });
   });
 
-  app.post('/api/training/start', (req, res) => {
+  app.put('/api/bot/style', (req, res) => {
     try {
-      const { durationDays, intervalMinutes, autoPromote, runPaperBot } = req.body || {};
-      const status = trainingEngine.start({
-        durationDays: durationDays !== undefined ? Number(durationDays) : 7,
-        intervalMinutes: intervalMinutes !== undefined ? Number(intervalMinutes) : 5,
-        autoPromote: autoPromote !== false,
-        runPaperBot: runPaperBot !== false,
+      const body = req.body || {};
+      if (body.activeStyle !== undefined && !isValidTradingStyle(body.activeStyle)) {
+        return res.status(400).json({ error: 'Invalid trading style. Must be SCALPING, DAY_TRADING, or LONG_HOLDING.' });
+      }
+      if (body.targetStyle !== undefined && !isValidTradingStyle(body.targetStyle)) {
+        return res.status(400).json({ error: 'Invalid targetStyle. Must be SCALPING, DAY_TRADING, or LONG_HOLDING.' });
+      }
+      if (
+        body.allocationScope !== undefined &&
+        body.allocationScope !== 'TOTAL_ACTIVE' &&
+        body.allocationScope !== 'PER_TRADE'
+      ) {
+        return res.status(400).json({ error: 'Invalid allocationScope. Must be TOTAL_ACTIVE or PER_TRADE.' });
+      }
+      const config = updateBotStyleConfig({
+        activeStyle: body.activeStyle,
+        targetStyle: body.targetStyle,
+        capitalBudgetUsd: body.capitalBudgetUsd !== undefined ? Number(body.capitalBudgetUsd) : undefined,
+        allocationScope: body.allocationScope,
+        autoAdaptEnabled: typeof body.autoAdaptEnabled === 'boolean' ? body.autoAdaptEnabled : undefined,
+        learnEveryNTrades: body.learnEveryNTrades !== undefined ? Number(body.learnEveryNTrades) : undefined,
+        styleParams: body.styleParams && typeof body.styleParams === 'object' ? body.styleParams : undefined,
       });
-      res.json(status);
+      botEngine.syncIntervalWithStyle();
+      res.json({
+        ok: true,
+        config,
+        presets: STYLE_PRESETS,
+        dailyPerformance: getDailyBudgetPerformance(config.capitalBudgetUsd),
+        botState: botEngine.getState(),
+      });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      res.status(400).json({ error: err.message || 'Failed to update trading style configuration' });
     }
   });
 
-  app.post('/api/training/pause', (_req, res) => {
-    res.json(trainingEngine.pause());
+  app.post('/api/bot/style/reset', (req, res) => {
+    const cur = getBotStyleConfig();
+    const rawStyle = req.body?.style;
+    const style: TradingStyle = isValidTradingStyle(rawStyle) ? rawStyle : cur.activeStyle;
+    const config = resetStylePreset(style, 'user');
+    botEngine.syncIntervalWithStyle();
+    res.json({
+      ok: true,
+      style,
+      config,
+      presets: STYLE_PRESETS,
+      botState: botEngine.getState(),
+    });
   });
 
-  app.post('/api/training/resume', (_req, res) => {
+  app.post('/api/bot/flatten-all', async (req, res) => {
+    if (!checkRateLimit('bot_flatten_all', 6, 60_000, req)) {
+      return res.status(429).json({ error: 'Rate limit exceeded for flatten-all requests.' });
+    }
     try {
-      res.json(trainingEngine.resume());
+      const reason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 200)
+          : 'Manual flatten-all requested by user';
+      const result = await botEngine.flattenAllPositions(reason, 'MANUAL');
+      res.json(result);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      res.status(400).json({ error: err.message || 'Failed to flatten open paper positions' });
     }
   });
 
-  app.post('/api/training/stop', (_req, res) => {
-    res.json(trainingEngine.stop());
-  });
-
-  app.post('/api/training/epoch-now', async (req, res) => {
-    if (!checkRateLimit('training_epoch_now', 10, 60_000, req)) {
-      return res.status(429).json({ error: 'Rate limit exceeded for manual training epochs.' });
-    }
-    try {
-      const status = await trainingEngine.runEpoch();
-      res.json(status);
-    } catch (err: any) {
-      res.status(400).json({ error: err.message });
-    }
+  app.get('/api/bot/daily-performance', (req, res) => {
+    const override = req.query.budgetUsd ? Number(req.query.budgetUsd) : undefined;
+    const validOverride = override && Number.isFinite(override) && override >= 100 && override <= 50000 ? override : undefined;
+    res.json(getDailyBudgetPerformance(validOverride));
   });
 
   app.get('/api/execution/quality', (_req, res) => {
@@ -1433,14 +1475,61 @@ async function bootstrap() {
   });
 
   app.put('/api/brain/config', (req, res) => {
-    const { enabled, signalGateEnabled, trainingGuidanceEnabled, vetoConfidenceThreshold } = req.body || {};
+    const { enabled, signalGateEnabled, learningEnabled, trainingGuidanceEnabled, vetoConfidenceThreshold } = req.body || {};
     const updated = aiBrain.updateConfig({
       enabled: typeof enabled === 'boolean' ? enabled : undefined,
       signalGateEnabled: typeof signalGateEnabled === 'boolean' ? signalGateEnabled : undefined,
+      learningEnabled: typeof learningEnabled === 'boolean' ? learningEnabled : undefined,
       trainingGuidanceEnabled: typeof trainingGuidanceEnabled === 'boolean' ? trainingGuidanceEnabled : undefined,
       vetoConfidenceThreshold: vetoConfidenceThreshold !== undefined ? Number(vetoConfidenceThreshold) : undefined,
     });
     res.json({ ok: true, config: updated, status: aiBrain.getStatus() });
+  });
+
+  app.get('/api/brain/learning', (req, res) => {
+    const rawStyle = req.query.style;
+    const style = isValidTradingStyle(rawStyle) ? rawStyle : undefined;
+    const activeOnly = req.query.activeOnly === 'true';
+    const limit = req.query.limit ? Number(req.query.limit) : 40;
+    res.json({
+      lessons: aiBrain.getLearningMemory({ style, activeOnly, limit }),
+      styleConfig: getBotStyleConfig(),
+      status: aiBrain.getStatus().learning,
+    });
+  });
+
+  app.post('/api/brain/learn-now', async (req, res) => {
+    if (!checkRateLimit('ai_brain_learn_now', 10, 60_000, req)) {
+      return res.status(429).json({ error: 'Rate limit exceeded for live learning cycles.' });
+    }
+    const rawStyle = req.body?.style;
+    const style = isValidTradingStyle(rawStyle) ? rawStyle : undefined;
+    const result = await aiBrain.learnFromClosedTrades({ force: true, style });
+    res.json({
+      ...result,
+      styleConfig: getBotStyleConfig(),
+      status: aiBrain.getStatus(),
+    });
+  });
+
+  app.patch('/api/brain/learning/:id', (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!id || id.length > 80) {
+      return res.status(400).json({ error: 'Invalid lesson id.' });
+    }
+    if (typeof req.body?.active !== 'boolean') {
+      return res.status(400).json({ error: 'active (boolean) is required.' });
+    }
+    const updated = aiBrain.toggleLearningLesson(id, req.body.active);
+    if (!updated) return res.status(404).json({ error: 'Lesson not found.' });
+    res.json({ ok: true, lesson: updated });
+  });
+
+  app.delete('/api/brain/learning', (req, res) => {
+    const rawStyle = req.query.style || req.body?.style;
+    const style = isValidTradingStyle(rawStyle) ? rawStyle : undefined;
+    const deleted = aiBrain.clearLearningMemory(style);
+    res.json({ ok: true, deleted });
   });
 
   app.post('/api/brain/test', async (req, res) => {
@@ -2540,7 +2629,6 @@ async function bootstrap() {
   const handleShutdown = (sig: string) => {
     console.log(`[Shutdown] Received ${sig}, stopping QuantPilot cleanly...`);
     try {
-      trainingEngine.clearTimersOnly();
       botEngine.clearTimersOnly();
     } catch {
       // ignore

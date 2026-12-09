@@ -745,6 +745,13 @@ export function getPaperAccountSummary() {
         takeProfit: p.take_profit,
         strategyId: p.strategy_id,
         strategyName: p.strategy_name,
+        tradingStyle: p.trading_style || 'DAY_TRADING',
+        highWaterPrice: p.high_water_price ?? p.current_price,
+        trailingStopPct: p.trailing_stop_pct ?? null,
+        maxHoldMinutes: p.max_hold_minutes ?? 180,
+        holdMinutes: p.opened_at
+          ? Number(Math.max(0, (Date.now() - new Date(p.opened_at).getTime()) / 60000).toFixed(1))
+          : 0,
         openedAt: p.opened_at,
       };
     }),
@@ -771,6 +778,10 @@ export function executePaperOrderTx(params: {
   riskResult?: any;
   feeBps?: number;
   slippageBps?: number;
+  tradingStyle?: string;
+  trailingStopPct?: number | null;
+  maxHoldMinutes?: number | null;
+  exitCategory?: string;
 }) {
   const existing = db.prepare(`SELECT * FROM orders WHERE client_order_id = ?`).get(params.clientOrderId) as any;
   if (existing) {
@@ -822,6 +833,25 @@ export function executePaperOrderTx(params: {
     const fee = Number((notional * (feeBps / 10000)).toFixed(2));
     const slippageCost = Number((Math.abs(fillPrice - baseFill) * params.qty).toFixed(2));
 
+    let closedTrade: {
+      id: string;
+      symbol: string;
+      side: string;
+      qty: number;
+      entryPrice: number;
+      exitPrice: number;
+      fee: number;
+      costBasis: number;
+      realizedPnl: number;
+      pnlPct: number;
+      holdMinutes: number;
+      tradingStyle: string;
+      exitCategory: string;
+      exitReason: string;
+      strategyId: string;
+      strategyName: string;
+    } | null = null;
+
     if (params.side === 'BUY') {
       const totalCost = notional + fee;
       if (acct.cash_balance < totalCost) {
@@ -830,17 +860,47 @@ export function executePaperOrderTx(params: {
       db.prepare(`UPDATE trading_accounts SET cash_balance = cash_balance - ?, updated_at = ? WHERE id = 'paper_primary'`)
         .run(totalCost, now);
 
+      const styleTag = params.tradingStyle || 'DAY_TRADING';
+      const trailPct = params.trailingStopPct ?? null;
+      const maxHold = params.maxHoldMinutes !== undefined && params.maxHoldMinutes !== null ? Math.max(0, Math.round(params.maxHoldMinutes)) : 180;
+
       if (pos) {
         const newQty = pos.qty + params.qty;
         const newAvg = (pos.qty * pos.avg_entry_price + notional) / newQty;
+        const highWater = Math.max(Number(pos.high_water_price || pos.current_price || fillPrice), params.marketPrice, fillPrice);
         db.prepare(`
-          UPDATE positions SET qty = ?, avg_entry_price = ?, current_price = ?, stop_loss = COALESCE(?, stop_loss), take_profit = COALESCE(?, take_profit), updated_at = ?
+          UPDATE positions
+          SET qty = ?, avg_entry_price = ?, current_price = ?,
+              stop_loss = COALESCE(?, stop_loss),
+              take_profit = COALESCE(?, take_profit),
+              trading_style = COALESCE(?, trading_style),
+              high_water_price = ?,
+              trailing_stop_pct = COALESCE(?, trailing_stop_pct),
+              max_hold_minutes = COALESCE(?, max_hold_minutes),
+              updated_at = ?
           WHERE id = ?
-        `).run(newQty, Number(newAvg.toFixed(4)), params.marketPrice, params.stopLoss ?? null, params.takeProfit ?? null, now, pos.id);
+        `).run(
+          newQty,
+          Number(newAvg.toFixed(4)),
+          params.marketPrice,
+          params.stopLoss ?? null,
+          params.takeProfit ?? null,
+          params.tradingStyle ?? null,
+          highWater,
+          trailPct,
+          params.maxHoldMinutes ?? null,
+          now,
+          pos.id
+        );
       } else {
         db.prepare(`
-          INSERT INTO positions (id, account_id, symbol, asset_class, sector, qty, avg_entry_price, current_price, stop_loss, take_profit, strategy_id, strategy_name, opened_at, updated_at)
-          VALUES (?, 'paper_primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO positions (
+            id, account_id, symbol, asset_class, sector, qty, avg_entry_price, current_price,
+            stop_loss, take_profit, strategy_id, strategy_name,
+            trading_style, high_water_price, trailing_stop_pct, max_hold_minutes,
+            opened_at, updated_at
+          )
+          VALUES (?, 'paper_primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           randomUUID(),
           params.symbol,
@@ -853,6 +913,10 @@ export function executePaperOrderTx(params: {
           params.takeProfit ?? null,
           params.strategyId ?? null,
           params.strategyName ?? 'Manual Paper',
+          styleTag,
+          Math.max(fillPrice, params.marketPrice),
+          trailPct,
+          maxHold,
           now,
           now
         );
@@ -877,20 +941,33 @@ export function executePaperOrderTx(params: {
         db.prepare(`UPDATE positions SET qty = ?, current_price = ?, updated_at = ? WHERE id = ?`).run(remaining, params.marketPrice, now, pos.id);
       }
 
-      const durHrs = Math.max(0.1, (Date.now() - new Date(pos.opened_at).getTime()) / 3600000);
+      const holdMinutes = Number(Math.max(0.1, (Date.now() - new Date(pos.opened_at).getTime()) / 60000).toFixed(1));
+      const durHrs = Number(Math.max(0.01, holdMinutes / 60).toFixed(3));
       const rr =
         pos.stop_loss && pos.take_profit && pos.avg_entry_price > pos.stop_loss
           ? Number(((pos.take_profit - pos.avg_entry_price) / (pos.avg_entry_price - pos.stop_loss)).toFixed(2))
           : 1.5;
 
+      const tradeId = randomUUID();
+      const styleTag = params.tradingStyle || pos.trading_style || 'DAY_TRADING';
+      const exitCat = params.exitCategory || 'MANUAL';
+      const exitReason = params.reasoning || 'Manual / Strategy Exit';
+      const stratId = pos.strategy_id || params.strategyId || 'manual';
+      const stratName = pos.strategy_name || params.strategyName || 'Manual Paper';
+
       db.prepare(`
-        INSERT INTO trades (id, account_id, symbol, strategy_id, strategy_name, side, entry_date, entry_price, exit_date, exit_price, qty, fees, pnl, pnl_pct, duration_hours, entry_signal, exit_reason, stop_loss, take_profit, risk_reward, bot_reasoning, market_conditions, notes, is_simulated)
-        VALUES (?, 'paper_primary', ?, ?, ?, 'LONG', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1)
+        INSERT INTO trades (
+          id, account_id, symbol, strategy_id, strategy_name, side, entry_date, entry_price,
+          exit_date, exit_price, qty, fees, pnl, pnl_pct, duration_hours, entry_signal, exit_reason,
+          stop_loss, take_profit, risk_reward, bot_reasoning, market_conditions, notes, is_simulated,
+          trading_style, allocated_usd, hold_minutes, exit_category
+        )
+        VALUES (?, 'paper_primary', ?, ?, ?, 'LONG', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?)
       `).run(
-        randomUUID(),
+        tradeId,
         params.symbol,
-        pos.strategy_id || params.strategyId || 'manual',
-        pos.strategy_name || params.strategyName || 'Manual Paper',
+        stratId,
+        stratName,
         pos.opened_at,
         pos.avg_entry_price,
         now,
@@ -899,15 +976,38 @@ export function executePaperOrderTx(params: {
         fee,
         realizedPnl,
         pnlPct,
-        Number(durHrs.toFixed(1)),
+        durHrs,
         params.source || 'paper_trade',
-        params.reasoning || 'Manual / Strategy Exit',
+        exitReason,
         pos.stop_loss,
         pos.take_profit,
         rr,
         params.reasoning || 'Executed via Paper Trading Engine',
-        'Paper Market Session'
+        `${styleTag} · Paper Session`,
+        styleTag,
+        Number(costBasis.toFixed(2)),
+        holdMinutes,
+        exitCat
       );
+
+      closedTrade = {
+        id: tradeId,
+        symbol: params.symbol,
+        side: 'LONG',
+        qty: sellQty,
+        entryPrice: pos.avg_entry_price,
+        exitPrice: fillPrice,
+        fee,
+        costBasis: Number(costBasis.toFixed(2)),
+        realizedPnl,
+        pnlPct,
+        holdMinutes,
+        tradingStyle: styleTag,
+        exitCategory: exitCat,
+        exitReason,
+        strategyId: stratId,
+        strategyName: stratName,
+      };
     }
 
     db.prepare(`
@@ -938,7 +1038,7 @@ export function executePaperOrderTx(params: {
     db.prepare(`INSERT INTO fills (id, order_id, account_id, symbol, side, qty, price, fee, filled_at) VALUES (?, ?, 'paper_primary', ?, ?, ?, ?, ?, ?)`)
       .run(randomUUID(), orderId, params.symbol, params.side, params.qty, fillPrice, fee, now);
 
-    return { duplicate: false, status: 'FILLED', orderId, fillPrice, fee };
+    return { duplicate: false, status: 'FILLED', orderId, fillPrice, fee, closedTrade };
   });
 
   return tx();

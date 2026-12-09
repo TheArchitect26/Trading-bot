@@ -13,6 +13,14 @@ import { dispatchNotification } from './providers/notifications';
 import { getSystemControlState, recordRiskEventV2 } from './recovery';
 import { checkUpcomingCatalysts } from './researchService';
 import { aiBrain } from './aiBrain';
+import {
+  getBotStyleConfig,
+  getDailyBudgetPerformance,
+  STYLE_PRESETS,
+  type BotStyleConfig,
+  type StyleParameters,
+  type TradingStyle,
+} from './tradingStyles';
 
 export type BotStateStatus =
   | 'OFFLINE'
@@ -30,9 +38,305 @@ export type BotStateStatus =
 
 type BotBroadcastFn = (event: string, payload: any) => void;
 
+const MIN_SLOT_BUDGET_USD = 50;
+
+function isUsEquityEodWindow(now: Date): boolean {
+  const day = now.getUTCDay();
+  if (day === 0 || day === 6) return false; // weekend
+  const minutesUtc = now.getUTCHours() * 60 + now.getUTCMinutes();
+  // US regular close is 20:00 UTC (EDT) or 21:00 UTC (EST); flatten near 20:50–21:15 UTC
+  return minutesUtc >= 20 * 60 + 50 && minutesUtc <= 21 * 60 + 15;
+}
+
+/**
+ * Pure helper for computing slot allocation budget strictly respecting the configured USD capital cap.
+ */
+export function computeSlotBudgetUsd(params: {
+  styleConfig: BotStyleConfig;
+  deployedUsd: number;
+  openPositionsCount: number;
+  cashBalance: number;
+}): { slotBudgetUsd: number; remainingBudgetUsd: number; reason?: string } {
+  const { styleConfig, deployedUsd, openPositionsCount, cashBalance } = params;
+  const activeParams = styleConfig.styles[styleConfig.activeStyle];
+  const budgetCap = styleConfig.capitalBudgetUsd;
+
+  if (openPositionsCount >= activeParams.maxConcurrentPositions) {
+    return {
+      slotBudgetUsd: 0,
+      remainingBudgetUsd: Math.max(0, Number((budgetCap - deployedUsd).toFixed(2))),
+      reason: `Max concurrent positions reached for ${activeParams.maxConcurrentPositions} slot(s).`,
+    };
+  }
+
+  if (styleConfig.allocationScope === 'PER_TRADE') {
+    const slot = Math.min(budgetCap, cashBalance);
+    if (slot < MIN_SLOT_BUDGET_USD) {
+      return { slotBudgetUsd: 0, remainingBudgetUsd: Number(slot.toFixed(2)), reason: 'Insufficient cash for minimum $50 slot.' };
+    }
+    return { slotBudgetUsd: Number(slot.toFixed(2)), remainingBudgetUsd: Number(slot.toFixed(2)) };
+  }
+
+  // TOTAL_ACTIVE (default): total active market value across all open bot positions <= capitalBudgetUsd
+  const remainingBudgetUsd = Math.max(0, Number((budgetCap - deployedUsd).toFixed(2)));
+  if (remainingBudgetUsd < MIN_SLOT_BUDGET_USD) {
+    return {
+      slotBudgetUsd: 0,
+      remainingBudgetUsd,
+      reason: `Active capital cap reached ($${deployedUsd.toFixed(2)} / $${budgetCap.toFixed(2)} USD deployed).`,
+    };
+  }
+
+  const openSlotsLeft = Math.max(1, activeParams.maxConcurrentPositions - openPositionsCount);
+  const equalSlice = budgetCap / Math.max(1, activeParams.maxConcurrentPositions);
+  const dynamicSlice = remainingBudgetUsd / openSlotsLeft;
+  const slot = Math.min(remainingBudgetUsd, cashBalance, Math.max(equalSlice, dynamicSlice));
+
+  if (slot < MIN_SLOT_BUDGET_USD) {
+    return { slotBudgetUsd: 0, remainingBudgetUsd, reason: 'Remaining budget below $50 minimum order size.' };
+  }
+  return { slotBudgetUsd: Number(slot.toFixed(2)), remainingBudgetUsd };
+}
+
+/**
+ * Pure helper evaluating trailing stop ratchet and exit condition for an open position.
+ */
+export function evaluatePositionExit(params: {
+  pos: {
+    symbol: string;
+    asset_class?: string;
+    avg_entry_price: number;
+    current_price: number;
+    stop_loss: number | null;
+    take_profit: number | null;
+    high_water_price?: number | null;
+    trailing_stop_pct?: number | null;
+    max_hold_minutes?: number | null;
+    opened_at: string;
+  };
+  styleParams: StyleParameters;
+  nowMs?: number;
+}): {
+  newHighWater: number;
+  newStopLoss: number | null;
+  stopRatcheted: boolean;
+  shouldExit: boolean;
+  exitCategory: 'TAKE_PROFIT' | 'TRAILING_STOP' | 'STOP_LOSS' | 'TIME_STOP' | 'EOD_FLATTEN' | null;
+  exitReason: string | null;
+  holdMinutes: number;
+} {
+  const { pos, styleParams } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const curP = Number(pos.current_price);
+  const entry = Number(pos.avg_entry_price);
+  const prevHigh = Number(pos.high_water_price ?? Math.max(entry, curP));
+  const newHighWater = Number(Math.max(prevHigh, curP).toFixed(4));
+
+  const trailPct =
+    pos.trailing_stop_pct !== undefined && pos.trailing_stop_pct !== null && Number(pos.trailing_stop_pct) > 0
+      ? Number(pos.trailing_stop_pct)
+      : Number(styleParams.trailingStopPct || 0);
+
+  let effectiveStop = pos.stop_loss !== null && pos.stop_loss !== undefined ? Number(pos.stop_loss) : null;
+  let stopRatcheted = false;
+
+  // Ratchet trailing stop strictly upward once price moves past entry + trailingStopPct
+  if (trailPct > 0 && entry > 0 && newHighWater >= entry * (1 + trailPct / 100)) {
+    const candidateStop = Number((newHighWater * (1 - trailPct / 100)).toFixed(4));
+    if (candidateStop > (effectiveStop ?? 0)) {
+      effectiveStop = candidateStop;
+      stopRatcheted = true;
+    }
+  }
+
+  const openedMs = new Date(pos.opened_at).getTime();
+  const holdMinutes = Number.isFinite(openedMs) ? Math.max(0, (nowMs - openedMs) / 60000) : 0;
+  const maxHold =
+    pos.max_hold_minutes !== undefined && pos.max_hold_minutes !== null
+      ? Number(pos.max_hold_minutes)
+      : Number(styleParams.maxHoldMinutes || 0);
+
+  // 1. Stop-Loss / Trailing Stop (highest priority)
+  if (effectiveStop !== null && curP <= effectiveStop) {
+    const isTrailing = effectiveStop > entry * 1.0001;
+    return {
+      newHighWater,
+      newStopLoss: effectiveStop,
+      stopRatcheted,
+      shouldExit: true,
+      exitCategory: isTrailing ? 'TRAILING_STOP' : 'STOP_LOSS',
+      exitReason: isTrailing
+        ? `Trailing-Stop locked profit at $${curP.toFixed(2)} (Trail SL $${effectiveStop.toFixed(2)}, High $${newHighWater.toFixed(2)})`
+        : `Stop-Loss triggered at $${curP.toFixed(2)} (SL $${effectiveStop.toFixed(2)})`,
+      holdMinutes,
+    };
+  }
+
+  // 2. Take-Profit
+  if (pos.take_profit !== null && pos.take_profit !== undefined && curP >= Number(pos.take_profit)) {
+    return {
+      newHighWater,
+      newStopLoss: effectiveStop,
+      stopRatcheted,
+      shouldExit: true,
+      exitCategory: 'TAKE_PROFIT',
+      exitReason: `Take-Profit target hit at $${curP.toFixed(2)} (TP $${Number(pos.take_profit).toFixed(2)})`,
+      holdMinutes,
+    };
+  }
+
+  // 3. Max Hold Timeout (prevents scalps & day trades from becoming accidental long holds)
+  if (maxHold > 0 && holdMinutes >= maxHold) {
+    const pnlPct = entry > 0 ? ((curP - entry) / entry) * 100 : 0;
+    return {
+      newHighWater,
+      newStopLoss: effectiveStop,
+      stopRatcheted,
+      shouldExit: true,
+      exitCategory: 'TIME_STOP',
+      exitReason: `Max hold limit reached (${Math.round(holdMinutes)}m / ${maxHold}m) — auto-closed at $${curP.toFixed(2)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%)`,
+      holdMinutes,
+    };
+  }
+
+  // 4. End-of-day equity flatten (keeps intraday accounts flat overnight)
+  const isCrypto = pos.asset_class === 'crypto' || pos.symbol.includes('-USD');
+  if (styleParams.flattenEndOfDay && !isCrypto && isUsEquityEodWindow(new Date(nowMs))) {
+    return {
+      newHighWater,
+      newStopLoss: effectiveStop,
+      stopRatcheted,
+      shouldExit: true,
+      exitCategory: 'EOD_FLATTEN',
+      exitReason: `End-of-day intraday flatten at $${curP.toFixed(2)} (no overnight equity holds)`,
+      holdMinutes,
+    };
+  }
+
+  return {
+    newHighWater,
+    newStopLoss: effectiveStop,
+    stopRatcheted,
+    shouldExit: false,
+    exitCategory: null,
+    exitReason: null,
+    holdMinutes,
+  };
+}
+
+/**
+ * Generates fast intraday scalp / day-trade candidates from scanner items so the bot
+ * catches frequent small moves even when daily swing strategies are quiet.
+ */
+function buildIntradayCandidates(params: {
+  scanItems: any[];
+  openSymbols: Set<string>;
+  existingSignalSymbols: Set<string>;
+  style: TradingStyle;
+  styleParams: StyleParameters;
+}): any[] {
+  const { scanItems, openSymbols, existingSignalSymbols, style, styleParams } = params;
+  if (style === 'LONG_HOLDING') return [];
+
+  const avoidSet = new Set(styleParams.avoidSymbols.map((s) => s.toUpperCase()));
+  const preferSet = new Set(styleParams.preferredSymbols.map((s) => s.toUpperCase()));
+
+  const candidates: Array<{ score: number; signal: any }> = [];
+
+  for (const item of scanItems || []) {
+    const sym = String(item.symbol || '').toUpperCase();
+    if (!sym || openSymbols.has(sym) || existingSignalSymbols.has(sym) || avoidSet.has(sym)) continue;
+
+    const price = Number(item.lastPrice || 0);
+    if (!Number.isFinite(price) || price <= 0) continue;
+
+    const rawScore = Number(item.opportunityScore ?? 0);
+    const prefBonus = preferSet.has(sym) ? 8 : 0;
+    const effectiveScore = rawScore + prefBonus;
+    if (effectiveScore < styleParams.minOpportunityScore) continue;
+
+    const rsi = Number(item.rsi14 ?? 50);
+    const chg = Number(item.dailyChangePct ?? 0);
+    const relVol = Number(item.relativeVolume ?? 1.0);
+    const atrPct = Number(item.atrPct ?? 1.2);
+
+    // Filter out extreme blow-off tops (overbought traps) or crashing knives
+    if (rsi > 76 || rsi < 22) continue;
+    if (chg < -6.5 || chg > 11.0) continue;
+
+    let setupLabel = '';
+    let setupBoost = 0;
+
+    if (style === 'SCALPING') {
+      if (rsi >= 26 && rsi <= 44) {
+        setupLabel = 'Micro Dip Pullback';
+        setupBoost = 5;
+      } else if (chg > 0.15 && rsi >= 45 && rsi <= 68 && relVol >= 0.85) {
+        setupLabel = 'Micro Momentum Burst';
+        setupBoost = 6;
+      } else if (item.isBreakout || relVol >= 1.15) {
+        setupLabel = 'Volume Breakout Scalp';
+        setupBoost = 7;
+      } else if (effectiveScore >= styleParams.minOpportunityScore + 4) {
+        setupLabel = 'High-Rank Liquidity Scalp';
+        setupBoost = 2;
+      } else {
+        continue;
+      }
+    } else {
+      // DAY_TRADING
+      if (rsi >= 28 && rsi <= 46 && chg > -3.5) {
+        setupLabel = 'Intraday Mean-Reversion Dip';
+        setupBoost = 5;
+      } else if (chg > 0.3 && rsi >= 48 && rsi <= 69 && relVol >= 0.9) {
+        setupLabel = 'Intraday Trend Continuation';
+        setupBoost = 6;
+      } else if (item.isBreakout) {
+        setupLabel = 'Intraday Range Breakout';
+        setupBoost = 7;
+      } else if (effectiveScore >= styleParams.minOpportunityScore + 6) {
+        setupLabel = 'Scanner Leader Intraday';
+        setupBoost = 2;
+      } else {
+        continue;
+      }
+    }
+
+    const sl = Number((price * (1 - styleParams.stopLossPct / 100)).toFixed(4));
+    const tp = Number((price * (1 + styleParams.takeProfitPct / 100)).toFixed(4));
+    const confidence = Math.min(92, Math.max(52, Math.round(effectiveScore + setupBoost)));
+
+    candidates.push({
+      score: effectiveScore + setupBoost,
+      signal: {
+        symbol: sym,
+        strategyId: style === 'SCALPING' ? 'intraday_scalper' : 'intraday_daytrader',
+        strategyName: `${STYLE_PRESETS[style].label} · ${setupLabel}`,
+        action: 'BUY',
+        confidence,
+        price,
+        stopLoss: sl,
+        takeProfit: tp,
+        atrPct,
+        sector: item.sector || 'Other',
+        assetClass: item.assetClass || (sym.includes('-USD') ? 'crypto' : 'stock'),
+        isIntradaySynthetic: true,
+        indicators: { rsi14: rsi, relativeVolume: relVol, volume: item.volume || 2_500_000 },
+        reason: `${setupLabel}: score ${rawScore.toFixed(0)}${prefBonus ? ' (+pref)' : ''}, RSI ${rsi.toFixed(1)}, move ${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%, relVol ${relVol.toFixed(2)}x · TP +${styleParams.takeProfitPct}% / SL -${styleParams.stopLossPct}% / max ${styleParams.maxHoldMinutes}m`,
+      },
+    });
+  }
+
+  return candidates
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 6)
+    .map((c) => c.signal);
+}
+
 class AutomatedBotEngine {
   private timer: NodeJS.Timeout | null = null;
   private isCycleRunning = false;
+  private closedSinceLastLearn = 0;
   private broadcaster: BotBroadcastFn = () => {};
   private onKillSwitchHook: (() => void) | null = null;
 
@@ -51,6 +355,43 @@ class AutomatedBotEngine {
     }
   }
 
+  public broadcastState() {
+    this.broadcaster('bot:state', this.getState());
+  }
+
+  /**
+   * Called whenever the user switches trading style or updates scan interval.
+   * Smoothly re-arms the active timer without stopping the bot.
+   */
+  public syncIntervalWithStyle() {
+    const styleCfg = getBotStyleConfig();
+    const activeParams = styleCfg.styles[styleCfg.activeStyle];
+    const intervalSec = Math.max(10, Number(activeParams.scanIntervalSec || 45));
+    db.prepare(`UPDATE bot_state SET scan_interval_sec = ?, updated_at = ? WHERE id = 'bot_primary'`)
+      .run(intervalSec, new Date().toISOString());
+
+    if (this.timer) {
+      clearInterval(this.timer);
+      const nextScanAt = new Date(Date.now() + intervalSec * 1000).toISOString();
+      db.prepare(`UPDATE bot_state SET next_scan_at = ?, current_activity = ? WHERE id = 'bot_primary'`)
+        .run(
+          nextScanAt,
+          `Active in ${STYLE_PRESETS[styleCfg.activeStyle].label} mode ($${styleCfg.capitalBudgetUsd.toLocaleString()} cap · ${intervalSec}s scan)`
+        );
+      this.timer = setInterval(() => {
+        void this.runCycle();
+      }, intervalSec * 1000);
+      addSystemLog(
+        'INFO',
+        'BotEngine',
+        `Switched live bot loop to ${STYLE_PRESETS[styleCfg.activeStyle].label}`,
+        `Scan ${intervalSec}s · TP +${activeParams.takeProfitPct}% · SL -${activeParams.stopLossPct}% · Cap $${styleCfg.capitalBudgetUsd}`
+      );
+    }
+
+    this.broadcaster('bot:state', this.getState());
+  }
+
   public resumeOnBoot() {
     const row = db.prepare(`SELECT status, kill_switch_active FROM bot_state WHERE id = 'bot_primary'`).get() as any;
     if (!row || row.kill_switch_active) return;
@@ -65,20 +406,35 @@ class AutomatedBotEngine {
     const row = db.prepare(`SELECT * FROM bot_state WHERE id = 'bot_primary'`).get() as any;
     const recentRuns = db.prepare(`SELECT * FROM bot_runs ORDER BY started_at DESC LIMIT 10`).all() as any[];
     const recentSignals = db.prepare(`SELECT * FROM signals ORDER BY created_at DESC LIMIT 20`).all() as any[];
-    const logs = db.prepare(`SELECT * FROM system_logs WHERE component IN ('BotEngine', 'RiskEngine', 'PaperEngine') ORDER BY created_at DESC LIMIT 40`).all() as any[];
+    const logs = db
+      .prepare(`SELECT * FROM system_logs WHERE component IN ('BotEngine', 'RiskEngine', 'PaperEngine', 'AIBrain') ORDER BY created_at DESC LIMIT 40`)
+      .all() as any[];
     const account = getPaperAccountSummary();
+    const styleConfig = getBotStyleConfig();
+    const dailyPerformance = getDailyBudgetPerformance(styleConfig.capitalBudgetUsd);
+    const activeParams = styleConfig.styles[styleConfig.activeStyle];
 
     return {
       status: (row?.status || 'STOPPED') as BotStateStatus,
       currentActivity: row?.current_activity || 'Idle',
-      currentStrategy: row?.current_strategy || 'Adaptive Momentum',
+      currentStrategy: row?.current_strategy || `${STYLE_PRESETS[styleConfig.activeStyle].label} Engine`,
       lastScanAt: row?.last_scan_at || null,
       nextScanAt: row?.next_scan_at || null,
-      scanIntervalSec: row?.scan_interval_sec || 30,
-      tradeCountToday: row?.trade_count_today || 0,
+      scanIntervalSec: activeParams.scanIntervalSec,
+      tradeCountToday: dailyPerformance.today.botEntriesToday,
+      closedTradesToday: dailyPerformance.today.closedTrades,
       errorCount: row?.error_count || 0,
       killSwitchActive: Boolean(row?.kill_switch_active),
-      todayPnl: account.dailyPnl,
+      todayPnl: dailyPerformance.today.netPnl,
+      accountDailyPnl: account.dailyPnl,
+      activeStyle: styleConfig.activeStyle,
+      activeStyleLabel: STYLE_PRESETS[styleConfig.activeStyle].label,
+      capitalBudgetUsd: styleConfig.capitalBudgetUsd,
+      deployedUsd: dailyPerformance.deployedUsd,
+      remainingBudgetUsd: dailyPerformance.remainingBudgetUsd,
+      closedSinceLastLearn: this.closedSinceLastLearn,
+      styleConfig,
+      dailyPerformance,
       updatedAt: row?.updated_at || new Date().toISOString(),
       recentRuns,
       recentSignals,
@@ -86,7 +442,17 @@ class AutomatedBotEngine {
     };
   }
 
-  private setState(status: BotStateStatus, activity: string, extra?: Partial<{ currentStrategy: string; lastScanAt: string; nextScanAt: string | null; errorCountInc: boolean; tradeCountInc: boolean }>) {
+  private setState(
+    status: BotStateStatus,
+    activity: string,
+    extra?: Partial<{
+      currentStrategy: string;
+      lastScanAt: string;
+      nextScanAt: string | null;
+      errorCountInc: boolean;
+      tradeCountInc: boolean;
+    }>
+  ) {
     const now = new Date().toISOString();
     const cur = db.prepare(`SELECT * FROM bot_state WHERE id = 'bot_primary'`).get() as any;
     const errCount = (cur?.error_count || 0) + (extra?.errorCountInc ? 1 : 0);
@@ -118,22 +484,47 @@ class AutomatedBotEngine {
     this.broadcaster('bot:state', this.getState());
   }
 
+  private maybeTriggerLearning(styleCfg: BotStyleConfig, triggerTradeId?: string) {
+    this.closedSinceLastLearn += 1;
+    if (this.closedSinceLastLearn >= styleCfg.learnEveryNTrades) {
+      this.closedSinceLastLearn = 0;
+      void aiBrain
+        .learnFromClosedTrades({
+          triggerTradeId,
+          style: styleCfg.activeStyle,
+        })
+        .catch((err) => {
+          addSystemLog('WARN', 'AIBrain', 'Background learning call error', err?.message || String(err));
+        });
+    }
+  }
+
   public start() {
     const row = db.prepare(`SELECT * FROM bot_state WHERE id = 'bot_primary'`).get() as any;
     if (row?.kill_switch_active) {
       db.prepare(`UPDATE bot_state SET kill_switch_active = 0 WHERE id = 'bot_primary'`).run();
       addAuditLog('user', 'KILL_SWITCH_RESET', 'bot_primary', 'Kill switch cleared on bot start');
     }
-    const tradingCfg = getSetting('trading', { scanIntervalSec: 30 });
-    const intervalSec = Math.max(10, Number(tradingCfg.scanIntervalSec || 30));
+    const styleCfg = getBotStyleConfig();
+    const activeParams = styleCfg.styles[styleCfg.activeStyle];
+    const intervalSec = Math.max(10, Number(activeParams.scanIntervalSec || 45));
     db.prepare(`UPDATE bot_state SET scan_interval_sec = ? WHERE id = 'bot_primary'`).run(intervalSec);
 
     if (this.timer) clearInterval(this.timer);
-    this.setState('SCANNING', 'Bot started — initiating first market scan');
-    addSystemLog('INFO', 'BotEngine', 'Automated paper bot started', `Scan interval: ${intervalSec}s`);
-    addAuditLog('user', 'BOT_START', 'bot_primary', `Interval ${intervalSec}s`);
+    const label = STYLE_PRESETS[styleCfg.activeStyle].label;
+    this.setState(
+      'SCANNING',
+      `Bot started in ${label} mode ($${styleCfg.capitalBudgetUsd.toLocaleString()} USD cap · ${intervalSec}s scan)`,
+      { currentStrategy: `${label} Engine` }
+    );
+    addSystemLog(
+      'INFO',
+      'BotEngine',
+      `Automated paper bot started (${label})`,
+      `Budget: $${styleCfg.capitalBudgetUsd} (${styleCfg.allocationScope}) · Scan: ${intervalSec}s · TP +${activeParams.takeProfitPct}% / SL -${activeParams.stopLossPct}%`
+    );
+    addAuditLog('user', 'BOT_START', 'bot_primary', `${styleCfg.activeStyle} · Cap $${styleCfg.capitalBudgetUsd} · Interval ${intervalSec}s`);
 
-    // Immediate cycle
     void this.runCycle();
     this.timer = setInterval(() => {
       void this.runCycle();
@@ -170,13 +561,59 @@ class AutomatedBotEngine {
     return this.getState();
   }
 
+  public async flattenAllPositions(reason = 'Manual flatten-all requested by user', exitCategory: 'MANUAL' | 'EOD_FLATTEN' = 'MANUAL') {
+    const tradingCfg = getSetting<Record<string, any>>('trading', { feeBps: 5, slippageBps: 5 });
+    const styleCfg = getBotStyleConfig();
+    const openPositions = db.prepare(`SELECT * FROM positions WHERE account_id = 'paper_primary'`).all() as any[];
+
+    if (openPositions.length === 0) {
+      return { ok: true, closedCount: 0, totalRealizedPnl: 0, closed: [], state: this.getState() };
+    }
+
+    const closed: any[] = [];
+    let totalRealizedPnl = 0;
+
+    for (const pos of openPositions) {
+      const curP = Number(pos.current_price || pos.avg_entry_price);
+      const fill = executePaperOrderTx({
+        clientOrderId: `flatten_${pos.symbol}_${Date.now()}_${randomUUID().slice(0, 6)}`,
+        symbol: pos.symbol,
+        side: 'SELL',
+        orderType: 'MARKET',
+        qty: pos.qty,
+        marketPrice: curP,
+        strategyId: pos.strategy_id,
+        strategyName: pos.strategy_name,
+        source: 'bot_flatten',
+        reasoning: reason,
+        feeBps: tradingCfg.feeBps,
+        slippageBps: tradingCfg.slippageBps,
+        tradingStyle: pos.trading_style || styleCfg.activeStyle,
+        exitCategory,
+      });
+      if (!fill.duplicate && 'closedTrade' in fill && fill.closedTrade) {
+        closed.push(fill.closedTrade);
+        totalRealizedPnl = Number((totalRealizedPnl + fill.closedTrade.realizedPnl).toFixed(2));
+        this.maybeTriggerLearning(styleCfg, fill.closedTrade.id);
+      }
+    }
+
+    addAuditLog('user', 'BOT_FLATTEN_ALL', 'paper_primary', `Closed ${closed.length} position(s), net P&L $${totalRealizedPnl.toFixed(2)} (${reason})`);
+    addSystemLog('INFO', 'PaperEngine', `Flattened ${closed.length} open paper position(s)`, `Net realized P&L: ${totalRealizedPnl >= 0 ? '+' : ''}$${totalRealizedPnl.toFixed(2)}`);
+
+    const postAcct = getPaperAccountSummary();
+    this.broadcaster('market:update', { account: postAcct });
+    this.broadcaster('bot:state', this.getState());
+
+    return { ok: true, closedCount: closed.length, totalRealizedPnl, closed, state: this.getState() };
+  }
+
   public async emergencyKillSwitch() {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
     const now = new Date().toISOString();
-    // Cancel all pending orders
     const cancelled = db.prepare(`UPDATE orders SET status = 'CANCELLED' WHERE account_id = 'paper_primary' AND status = 'PENDING'`).run();
     db.prepare(`UPDATE bot_state SET kill_switch_active = 1, status = 'STOPPED', current_activity = 'EMERGENCY KILL SWITCH ACTIVATED — All pending orders cancelled', next_scan_at = NULL, updated_at = ? WHERE id = 'bot_primary'`).run(now);
 
@@ -210,14 +647,19 @@ class AutomatedBotEngine {
     let signalsCount = 0;
     let ordersPlaced = 0;
     let vetoedCount = 0;
+    let exitsCount = 0;
 
     try {
-      const tradingCfg = getSetting<Record<string, any>>('trading', { scanIntervalSec: 30, feeBps: 5, slippageBps: 5, paperAutoExecute: true });
+      const tradingCfg = getSetting<Record<string, any>>('trading', { feeBps: 5, slippageBps: 5, paperAutoExecute: true });
       const riskCfg = getSetting<Record<string, any>>('risk', {});
-      const intervalSec = Math.max(10, Number(tradingCfg.scanIntervalSec || 30));
+      const styleCfg = getBotStyleConfig();
+      const activeStyle = styleCfg.activeStyle;
+      const styleParams = styleCfg.styles[activeStyle];
+      const styleLabel = STYLE_PRESETS[activeStyle].label;
+      const intervalSec = Math.max(10, Number(styleParams.scanIntervalSec || 45));
 
       marketData.advanceDemoTick();
-      this.setState('SCANNING', 'Scanning asset universe & calculating Python technical indicators...');
+      this.setState('SCANNING', `[${styleLabel}] Scanning universe & indicators ($${styleCfg.capitalBudgetUsd.toLocaleString()} cap)...`);
 
       const scanRes = await marketData.scanMarket({});
       scannedCount = scanRes.totalScanned || 0;
@@ -226,57 +668,79 @@ class AutomatedBotEngine {
         priceMap.set(item.symbol, item);
       }
 
-      // Update live mark-to-market prices on open paper positions & check pending limit orders
+      // 1. Update live mark-to-market prices on open paper positions
       const openPositions = db.prepare(`SELECT * FROM positions WHERE account_id = 'paper_primary'`).all() as any[];
+      const markNow = new Date().toISOString();
       for (const pos of openPositions) {
         const latest = priceMap.get(pos.symbol);
-        if (latest) {
+        if (latest && Number.isFinite(Number(latest.lastPrice)) && Number(latest.lastPrice) > 0) {
           db.prepare(`UPDATE positions SET current_price = ?, updated_at = ? WHERE id = ?`)
-            .run(latest.lastPrice, new Date().toISOString(), pos.id);
+            .run(latest.lastPrice, markNow, pos.id);
         }
       }
 
-      // Check SL / TP on open positions
-      this.setState('MANAGING_POSITION', `Monitoring ${openPositions.length} open paper positions for SL/TP exits...`);
+      // 2. Manage trailing stops, TP/SL, max-hold time-stops, and EOD flatten
+      if (openPositions.length > 0) {
+        this.setState('MANAGING_POSITION', `[${styleLabel}] Checking ${openPositions.length} open position(s) for TP/SL/Trail/Timeout...`);
+      }
       const refreshedPositions = db.prepare(`SELECT * FROM positions WHERE account_id = 'paper_primary'`).all() as any[];
       for (const pos of refreshedPositions) {
-        const curP = pos.current_price;
-        let exitReason: string | null = null;
-        if (pos.stop_loss && curP <= pos.stop_loss) {
-          exitReason = `Stop-Loss triggered at $${curP.toFixed(2)} (SL $${pos.stop_loss})`;
-        } else if (pos.take_profit && curP >= pos.take_profit) {
-          exitReason = `Take-Profit target hit at $${curP.toFixed(2)} (TP $${pos.take_profit})`;
+        const evalExit = evaluatePositionExit({ pos, styleParams });
+
+        // Persist updated high-water mark & ratcheted trailing stop
+        if (evalExit.newHighWater !== pos.high_water_price || evalExit.stopRatcheted) {
+          db.prepare(`UPDATE positions SET high_water_price = ?, stop_loss = ?, updated_at = ? WHERE id = ?`)
+            .run(evalExit.newHighWater, evalExit.newStopLoss, new Date().toISOString(), pos.id);
+          if (evalExit.stopRatcheted) {
+            addSystemLog(
+              'INFO',
+              'BotEngine',
+              `Ratcheted trailing stop on ${pos.symbol} -> $${evalExit.newStopLoss?.toFixed(2)}`,
+              `High-water $${evalExit.newHighWater.toFixed(2)} · Entry $${Number(pos.avg_entry_price).toFixed(2)}`
+            );
+          }
         }
-        if (exitReason) {
-          this.setState('EXITING', `Closing ${pos.symbol}: ${exitReason}`);
-          const exitClientId = `bot_exit_${pos.symbol}_${Date.now()}`;
-          executePaperOrderTx({
+
+        if (evalExit.shouldExit && evalExit.exitReason && evalExit.exitCategory) {
+          this.setState('EXITING', `[${styleLabel}] Closing ${pos.symbol}: ${evalExit.exitReason}`);
+          const exitClientId = `bot_exit_${pos.symbol}_${Date.now()}_${randomUUID().slice(0, 6)}`;
+          const fill = executePaperOrderTx({
             clientOrderId: exitClientId,
             symbol: pos.symbol,
             side: 'SELL',
             orderType: 'MARKET',
             qty: pos.qty,
-            marketPrice: curP,
+            marketPrice: pos.current_price,
             strategyId: pos.strategy_id,
             strategyName: pos.strategy_name,
             source: 'bot_exit',
-            reasoning: exitReason,
+            reasoning: evalExit.exitReason,
             feeBps: tradingCfg.feeBps,
             slippageBps: tradingCfg.slippageBps,
+            tradingStyle: pos.trading_style || activeStyle,
+            exitCategory: evalExit.exitCategory,
           });
-          ordersPlaced++;
-          addSystemLog('INFO', 'PaperEngine', `Bot closed ${pos.symbol}`, exitReason);
-          await dispatchNotification({
-            severity: exitReason.includes('Take-Profit') ? 'success' : 'warning',
-            title: `Position Closed: ${pos.symbol}`,
-            message: exitReason,
-            symbol: pos.symbol,
-          });
+          if (!fill.duplicate) {
+            ordersPlaced++;
+            exitsCount++;
+            const closed = 'closedTrade' in fill ? fill.closedTrade : null;
+            const pnlStr = closed ? ` · P&L ${closed.realizedPnl >= 0 ? '+' : ''}$${closed.realizedPnl.toFixed(2)} (${closed.pnlPct >= 0 ? '+' : ''}${closed.pnlPct}%)` : '';
+            addSystemLog('INFO', 'PaperEngine', `Bot closed ${pos.symbol} [${evalExit.exitCategory}]`, `${evalExit.exitReason}${pnlStr}`);
+            await dispatchNotification({
+              severity: evalExit.exitCategory === 'TAKE_PROFIT' || evalExit.exitCategory === 'TRAILING_STOP' ? 'success' : 'warning',
+              title: `Closed ${pos.symbol} (${evalExit.exitCategory.replace('_', ' ')})`,
+              message: `${evalExit.exitReason}${pnlStr}`,
+              symbol: pos.symbol,
+            });
+            if (closed) {
+              this.maybeTriggerLearning(styleCfg, closed.id);
+            }
+          }
         }
       }
 
-      // Evaluate enabled strategies in Python
-      this.setState('ANALYSING', 'Evaluating enabled quantitative strategies in Python...');
+      // 3. Evaluate enabled Python strategies + intraday candidates
+      this.setState('ANALYSING', `[${styleLabel}] Evaluating strategies & intraday setups...`);
       const strategies = db
         .prepare(`SELECT id, key, name, timeframe, parameters_json, risk_rules_json, enabled, drift_state, revalidation_required FROM strategies WHERE enabled = 1`)
         .all()
@@ -294,6 +758,7 @@ class AutomatedBotEngine {
 
       const activeAccount = getPaperAccountSummary();
       const openSymbols = activeAccount.positions.map((p: any) => p.symbol);
+      const openSymbolSet = new Set<string>(openSymbols.map((s: string) => s.toUpperCase()));
       const pendingOrders = db.prepare(`SELECT * FROM orders WHERE account_id = 'paper_primary' AND status = 'PENDING'`).all() as any[];
 
       const cycleSymbols = Array.from(
@@ -301,7 +766,7 @@ class AutomatedBotEngine {
           'SPY',
           'BTC-USD',
           ...openSymbols,
-          ...(scanRes.items || []).slice(0, 10).map((i: any) => i.symbol),
+          ...(scanRes.items || []).slice(0, 12).map((i: any) => i.symbol),
         ])
       );
       const liveExternalBars = marketData.isLiveEnabled()
@@ -315,10 +780,42 @@ class AutomatedBotEngine {
         tickOffset: marketData.advanceDemoTick() * 0.25,
       });
 
-      const signals = evalRes.signals || [];
+      const avoidSet = new Set(styleParams.avoidSymbols.map((s) => s.toUpperCase()));
+      const preferSet = new Set(styleParams.preferredSymbols.map((s) => s.toUpperCase()));
+
+      // Normalize BUY stops/targets to the active trading style so Scalping/Day Trading always locks small quick profits
+      const strategySignals = (evalRes.signals || [])
+        .filter((s: any) => !(s.action === 'BUY' && avoidSet.has(String(s.symbol || '').toUpperCase())))
+        .map((s: any) => {
+          if (s.action === 'BUY' && (activeStyle === 'SCALPING' || activeStyle === 'DAY_TRADING')) {
+            const px = Number(s.price || 0);
+            const prefBoost = preferSet.has(String(s.symbol || '').toUpperCase()) ? 6 : 0;
+            return {
+              ...s,
+              confidence: Math.min(95, Number(s.confidence || 60) + prefBoost),
+              stopLoss: Number((px * (1 - styleParams.stopLossPct / 100)).toFixed(4)),
+              takeProfit: Number((px * (1 + styleParams.takeProfitPct / 100)).toFixed(4)),
+              reason: `${s.reason} [${styleLabel} TP +${styleParams.takeProfitPct}% / SL -${styleParams.stopLossPct}% / max ${styleParams.maxHoldMinutes}m]`,
+            };
+          }
+          return s;
+        });
+
+      const existingSigSymbols = new Set<string>(strategySignals.map((s: any) => String(s.symbol || '').toUpperCase()));
+      const intradaySignals = buildIntradayCandidates({
+        scanItems: scanRes.items || [],
+        openSymbols: openSymbolSet,
+        existingSignalSymbols: existingSigSymbols,
+        style: activeStyle,
+        styleParams,
+      });
+
+      const signals = [...strategySignals, ...intradaySignals].sort(
+        (a: any, b: any) => Number(b.confidence || 0) - Number(a.confidence || 0)
+      );
       signalsCount = signals.length;
 
-      // Evaluate current Market Regime (SPY equities/ETF benchmark & BTC-USD crypto benchmark)
+      // 4. Evaluate Market Regime (SPY equities/ETF benchmark & BTC-USD crypto benchmark)
       const [eqRegime, cryptoRegime] = await Promise.all([
         pythonEngine.call('detect_regime', { symbol: 'SPY', timeframe: '1D', externalBars: liveExternalBars }),
         pythonEngine.call('detect_regime', { symbol: 'BTC-USD', timeframe: '1D', externalBars: liveExternalBars }),
@@ -353,28 +850,53 @@ class AutomatedBotEngine {
         );
       }
 
-      // Check recent loss streak for cooldown/consecutive loss guard
-      const lastTrades = db.prepare(`SELECT pnl, exit_date FROM trades WHERE account_id = 'paper_primary' ORDER BY exit_date DESC LIMIT 5`).all() as any[];
+      // 5. Today's loss streak & active style cooldown (reset streak cleanly at new UTC day)
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const todayLastTrades = db
+        .prepare(`SELECT pnl, exit_date FROM trades WHERE account_id = 'paper_primary' AND substr(exit_date, 1, 10) = ? ORDER BY exit_date DESC LIMIT 8`)
+        .all(todayKey) as any[];
       let consecutiveLosses = 0;
-      for (const tr of lastTrades) {
+      for (const tr of todayLastTrades) {
         if (tr.pnl < 0) consecutiveLosses++;
         else break;
       }
-      const lastLossTime = lastTrades[0] && lastTrades[0].pnl < 0 ? new Date(lastTrades[0].exit_date).getTime() : 0;
-      const cooldownMins = Number(riskCfg.cooldownMinutesAfterLoss || 60);
-      const inCooldown = lastLossTime > 0 && Date.now() - lastLossTime < cooldownMins * 60000;
+      const lastLossTime = todayLastTrades[0] && todayLastTrades[0].pnl < 0 ? new Date(todayLastTrades[0].exit_date).getTime() : 0;
+      const cooldownMins = Number(styleParams.cooldownMinutesAfterLoss ?? riskCfg.cooldownMinutesAfterLoss ?? 5);
+      const inCooldown = cooldownMins > 0 && lastLossTime > 0 && Date.now() - lastLossTime < cooldownMins * 60000;
 
       const stratKeyById = new Map<string, string>(strategies.map((s) => [s.id, s.key]));
       const stratMetaById = new Map<string, any>(strategies.map((s) => [s.id, s]));
 
-      // Process top signals (cap at 2 orders per cycle)
-      for (const sig of signals.slice(0, 4)) {
-        this.setState('SIGNAL_GENERATED', `${sig.action} signal on ${sig.symbol} via ${sig.strategyName}`, {
-          currentStrategy: sig.strategyName,
-        });
+      let entriesPlacedThisCycle = 0;
+      const dailyPerfStart = getDailyBudgetPerformance(styleCfg.capitalBudgetUsd);
+      let entriesToday = dailyPerfStart.today.botEntriesToday;
+
+      // 6. Process top candidate signals (bounded by style maxOrdersPerCycle, maxTradesPerDay, and $2,000 budget cap)
+      for (const sig of signals.slice(0, 6)) {
+        if (sig.action === 'BUY' && entriesPlacedThisCycle >= styleParams.maxOrdersPerCycle) break;
+
+        if (sig.action === 'BUY' && entriesToday >= styleParams.maxTradesPerDay) {
+          addSystemLog(
+            'INFO',
+            'BotEngine',
+            `Daily trade cap reached (${entriesToday}/${styleParams.maxTradesPerDay}) in ${styleLabel} mode`,
+            'Monitoring open positions only until next UTC session.'
+          );
+          break;
+        }
+
+        // Skip if US equity EOD flatten window is active in intraday mode
+        const isCrypto = sig.assetClass === 'crypto' || String(sig.symbol || '').includes('-USD');
+        if (sig.action === 'BUY' && styleParams.flattenEndOfDay && !isCrypto && isUsEquityEodWindow(new Date())) {
+          continue;
+        }
 
         // Skip if already a pending order for symbol
         if (pendingOrders.some((o) => o.symbol === sig.symbol)) continue;
+
+        this.setState('SIGNAL_GENERATED', `[${styleLabel}] ${sig.action} candidate ${sig.symbol} via ${sig.strategyName}`, {
+          currentStrategy: sig.strategyName,
+        });
 
         const stratObj = stratMetaById.get(sig.strategyId);
         if (sig.action === 'BUY' && stratObj && (stratObj.revalidationRequired || stratObj.driftState === 'SUSPENDED' || stratObj.driftState === 'DEGRADED')) {
@@ -388,32 +910,76 @@ class AutomatedBotEngine {
           continue;
         }
 
-        const sigRegime = sig.assetClass === 'crypto' ? cryptoRegime : eqRegime;
-        const sKey = stratKeyById.get(sig.strategyId) || '';
-        const unsuitableList: string[] = sigRegime?.unsuitableStrategies || [];
-        if (sig.action === 'BUY' && sKey && unsuitableList.includes(sKey)) {
-          vetoedCount++;
-          addSystemLog(
-            'INFO',
-            'BotEngine',
-            `Regime filter skipped BUY ${sig.symbol} (${sig.strategyName})`,
-            `Current ${sigRegime.symbol} regime=${sigRegime.regime} (${sigRegime.riskEnvironment})`
-          );
+        const sigRegime = isCrypto ? cryptoRegime : eqRegime;
+        if (sig.action === 'BUY') {
+          const isRiskOff = sigRegime?.riskEnvironment === 'RISK_OFF' || sigRegime?.regime === 'HIGH_VOLATILITY_BEAR';
+          if (isRiskOff) {
+            vetoedCount++;
+            addSystemLog(
+              'INFO',
+              'BotEngine',
+              `Regime filter blocked BUY ${sig.symbol} (${sigRegime?.regime})`,
+              `Risk environment is ${sigRegime?.riskEnvironment}`
+            );
+            continue;
+          }
+          // For LONG_HOLDING, strictly enforce Python strategy unsuitable list; for SCALPING/DAY_TRADING allow quick setups in non-RISK_OFF regimes
+          if (activeStyle === 'LONG_HOLDING') {
+            const sKey = stratKeyById.get(sig.strategyId) || '';
+            const unsuitableList: string[] = sigRegime?.unsuitableStrategies || [];
+            if (sKey && unsuitableList.includes(sKey)) {
+              vetoedCount++;
+              addSystemLog(
+                'INFO',
+                'BotEngine',
+                `Regime filter skipped BUY ${sig.symbol} (${sig.strategyName})`,
+                `Current ${sigRegime.symbol} regime=${sigRegime.regime} (${sigRegime.riskEnvironment})`
+              );
+              continue;
+            }
+          }
+        }
+
+        const freshAccount = getPaperAccountSummary();
+        const existingPos = freshAccount.positions.find((p: any) => p.symbol === sig.symbol);
+
+        // Enforce strict $2,000 USD capital budget cap & concurrent slots for BUYs
+        let targetQty = 0;
+        let slotBudgetUsd = 0;
+        if (sig.action === 'BUY') {
+          if (existingPos) continue; // Avoid stacking duplicate intraday lots on the same symbol
+          const deployedUsd = freshAccount.positions.reduce((a: number, p: any) => a + Math.max(0, Number(p.marketValue || 0)), 0);
+          const alloc = computeSlotBudgetUsd({
+            styleConfig: styleCfg,
+            deployedUsd,
+            openPositionsCount: freshAccount.positions.length,
+            cashBalance: freshAccount.cashBalance,
+          });
+          if (alloc.slotBudgetUsd < MIN_SLOT_BUDGET_USD) {
+            addSystemLog('INFO', 'BotEngine', `Budget gate paused new BUY ${sig.symbol}`, alloc.reason || 'Budget fully deployed');
+            break;
+          }
+          slotBudgetUsd = alloc.slotBudgetUsd;
+          targetQty = Number((slotBudgetUsd / Number(sig.price)).toFixed(4));
+          if (targetQty <= 0) continue;
+        } else if (existingPos) {
+          targetQty = existingPos.qty;
+        } else {
           continue;
         }
 
-        this.setState('RISK_CHECK', `Running deterministic Python risk veto check for ${sig.symbol}...`);
-        const freshAccount = getPaperAccountSummary();
-        const existingPos = freshAccount.positions.find((p: any) => p.symbol === sig.symbol);
+        this.setState('RISK_CHECK', `[${styleLabel}] Python risk veto check for ${sig.symbol} ($${slotBudgetUsd.toFixed(0)} slot)...`);
 
         const catalystCheck = sig.action === 'BUY' ? checkUpcomingCatalysts(sig.symbol, 24) : { highImpactRisk: false, events: [] };
         const catalystMult = catalystCheck.highImpactRisk ? 0.5 : 1.0;
         if (catalystCheck.highImpactRisk) {
+          targetQty = Number((targetQty * catalystMult).toFixed(4));
+          slotBudgetUsd = Number((targetQty * Number(sig.price)).toFixed(2));
           addSystemLog(
             'INFO',
             'CatalystGuard',
             `Pre-event risk window active for ${sig.symbol}`,
-            `Scaling sizing 0.5x due to ${catalystCheck.events.map((e: any) => e.title).join(', ')}`
+            `Scaling slot 0.5x to $${slotBudgetUsd.toFixed(0)} due to ${catalystCheck.events.map((e: any) => e.title).join(', ')}`
           );
         }
 
@@ -453,7 +1019,8 @@ class AutomatedBotEngine {
           order: {
             symbol: sig.symbol,
             side: sig.action,
-            qty: sig.action === 'SELL' && existingPos ? existingPos.qty : 0, // 0 triggers risk-based sizing
+            qty: targetQty,
+            allowFractional: true,
             price: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -471,6 +1038,12 @@ class AutomatedBotEngine {
           assetMeta: { sector: sig.sector, assetClass: sig.assetClass, atrPct: sig.atrPct },
           recentState: { consecutiveLosses, inCooldown, candidateMaxCorrelation },
         });
+
+        // Double-clamp so order NEVER exceeds EITHER the Python Risk Engine OR the $2,000 USD budget slot
+        const cappedQty =
+          sig.action === 'BUY'
+            ? Number(Math.min(Number(riskCheck.adjustedQty || 0), targetQty).toFixed(4))
+            : Number(riskCheck.adjustedQty || 0);
 
         const sigId = randomUUID();
         db.prepare(`
@@ -501,7 +1074,7 @@ class AutomatedBotEngine {
           continue;
         }
 
-        if (tradingCfg.paperAutoExecute && riskCheck.adjustedQty > 0 && ordersPlaced < 2) {
+        if (tradingCfg.paperAutoExecute && cappedQty > 0) {
           const ctrl = getSystemControlState();
           if (sig.action === 'BUY' && (ctrl.newEntriesBlocked || ctrl.responseLevel === 'HARD_STOP')) {
             vetoedCount++;
@@ -514,13 +1087,14 @@ class AutomatedBotEngine {
             continue;
           }
 
-          // AI Brain Co-Pilot Pre-Trade Signal Gate (strictly risk-reducing: APPROVE / CAUTION / VETO)
-          let aiReviewedQty = riskCheck.adjustedQty;
+          // Gemini 4 Flash Pre-Trade Brain Gate (style-aware + uses active learned lessons)
+          let aiReviewedQty = cappedQty;
           let aiNote = '';
           if (sig.action === 'BUY') {
             const headlineRows = db
-              .prepare(`SELECT headline FROM news_articles WHERE symbols_json LIKE ? OR published_at IS NOT NULL ORDER BY published_at DESC LIMIT 4`)
+              .prepare(`SELECT headline FROM news_articles WHERE symbols_json LIKE ? OR published_at IS NOT NULL ORDER BY published_at DESC LIMIT 3`)
               .all(`%${sig.symbol}%`) as Array<{ headline: string }>;
+            const livePerf = getDailyBudgetPerformance(styleCfg.capitalBudgetUsd);
             const aiReview = await aiBrain.evaluateSignal({
               symbol: sig.symbol,
               action: sig.action,
@@ -534,6 +1108,17 @@ class AutomatedBotEngine {
               atrPct: sig.atrPct,
               sector: sig.sector,
               assetClass: sig.assetClass,
+              tradingStyle: activeStyle,
+              allocatedUsd: Number((cappedQty * Number(sig.price)).toFixed(2)),
+              budgetUsd: styleCfg.capitalBudgetUsd,
+              todayStats: {
+                closedTrades: livePerf.today.closedTrades,
+                botEntriesToday: livePerf.today.botEntriesToday,
+                maxTradesPerDay: livePerf.today.maxTradesPerDay,
+                netPnl: livePerf.today.netPnl,
+                roiOnBudgetPct: livePerf.today.roiOnBudgetPct,
+                winRatePct: livePerf.today.winRatePct,
+              },
               regime: sigRegime
                 ? { regime: sigRegime.regime, confidence: sigRegime.confidence, riskEnvironment: sigRegime.riskEnvironment }
                 : undefined,
@@ -547,9 +1132,10 @@ class AutomatedBotEngine {
               recentHeadlines: headlineRows.map((h) => h.headline),
             });
             if (aiReview.used) {
-              aiNote = ` | AI Brain ${aiReview.verdict} (${aiReview.confidencePct}%): ${aiReview.thesis}`;
+              aiNote = ` | Gemini ${aiReview.verdict} (${aiReview.confidencePct}%): ${aiReview.thesis}`;
+              const shortAi = `AI ${aiReview.verdict} (${aiReview.confidencePct}%): ${aiReview.thesis}`;
               db.prepare(`UPDATE signals SET risk_notes = CASE WHEN risk_notes = '' THEN ? ELSE risk_notes || ' | ' || ? END WHERE id = ?`)
-                .run(`AI ${aiReview.verdict} (${aiReview.confidencePct}%): ${aiReview.thesis}`, `AI ${aiReview.verdict} (${aiReview.confidencePct}%): ${aiReview.thesis}`, sigId);
+                .run(shortAi, shortAi, sigId);
 
               if (aiReview.verdict === 'VETO') {
                 vetoedCount++;
@@ -558,15 +1144,26 @@ class AutomatedBotEngine {
                 continue;
               }
               if (aiReview.verdict === 'CAUTION' && aiReview.sizeMultiplier < 1) {
-                aiReviewedQty = Number((riskCheck.adjustedQty * aiReview.sizeMultiplier).toFixed(4));
-                if (sig.assetClass !== 'crypto') aiReviewedQty = Math.max(1, Math.floor(aiReviewedQty));
-                addSystemLog('INFO', 'AIBrain', `Scaled BUY ${sig.symbol} size by ${aiReview.sizeMultiplier}x`, aiReview.thesis);
+                aiReviewedQty = Number((cappedQty * aiReview.sizeMultiplier).toFixed(4));
+                if (aiReviewedQty * Number(sig.price) < MIN_SLOT_BUDGET_USD * 0.5) continue;
+                addSystemLog(
+                  'INFO',
+                  'AIBrain',
+                  `Scaled BUY ${sig.symbol} size by ${aiReview.sizeMultiplier}x ($${(aiReviewedQty * Number(sig.price)).toFixed(0)})`,
+                  aiReview.thesis
+                );
               }
             }
           }
 
-          this.setState('ORDER_PENDING', `Simulating execution & submitting paper ${sig.action} ${aiReviewedQty} ${sig.symbol}...`);
-          const clientOrdId = `bot_${sig.strategyId}_${sig.symbol}_${Math.floor(Date.now() / 60000)}`;
+          const finalNotional = Number((aiReviewedQty * Number(sig.price)).toFixed(2));
+          this.setState(
+            'ORDER_PENDING',
+            `[${styleLabel}] Executing paper ${sig.action} ${aiReviewedQty} ${sig.symbol} (~$${finalNotional.toFixed(0)})...`
+          );
+
+          const dedupBucketMs = activeStyle === 'LONG_HOLDING' ? 60000 : 15000;
+          const clientOrdId = `bot_${activeStyle}_${sig.symbol}_${Math.floor(Date.now() / dedupBucketMs)}`;
           const simExec = await pythonEngine.call('simulate_execution', {
             order: {
               symbol: sig.symbol,
@@ -613,12 +1210,14 @@ class AutomatedBotEngine {
             continue;
           }
 
+          const execQty = sig.action === 'BUY' ? Number(Math.min(Number(simExec.filledQty), aiReviewedQty).toFixed(4)) : simExec.filledQty;
+
           const fillRes = executePaperOrderTx({
             clientOrderId: clientOrdId,
             symbol: sig.symbol,
             side: sig.action,
             orderType: 'MARKET',
-            qty: simExec.filledQty,
+            qty: execQty,
             marketPrice: sig.price,
             stopLoss: sig.stopLoss,
             takeProfit: sig.takeProfit,
@@ -627,30 +1226,48 @@ class AutomatedBotEngine {
             assetClass: sig.assetClass,
             sector: sig.sector,
             source: 'bot_auto',
-            reasoning: `${sig.reason} | Risk-sized ${riskCheck.riskPct}% equity · Exec ${simExec.status} (${simExec.totalFrictionBps}bps friction, ${simExec.latencyMs}ms)${aiNote}`,
+            reasoning: `[${styleLabel}] ${sig.reason} | Slot $${(execQty * Number(sig.price)).toFixed(0)} / $${styleCfg.capitalBudgetUsd} cap · Exec ${simExec.status} (${simExec.totalFrictionBps}bps)${aiNote}`,
             riskResult: riskCheck,
             feeBps: tradingCfg.feeBps,
             slippageBps: Math.max(Number(tradingCfg.slippageBps ?? 5), Number(simExec.totalFrictionBps || 5) - Number(tradingCfg.feeBps ?? 5)),
+            tradingStyle: activeStyle,
+            trailingStopPct: styleParams.trailingStopPct,
+            maxHoldMinutes: styleParams.maxHoldMinutes,
+            exitCategory: sig.action === 'SELL' ? 'MANUAL' : undefined,
           });
 
           if (!fillRes.duplicate) {
             const filledAt = 'fillPrice' in fillRes && fillRes.fillPrice ? fillRes.fillPrice : simExec.fillPrice;
             ordersPlaced++;
-            this.setState('POSITION_OPEN', `Filled ${sig.action} ${simExec.filledQty} ${sig.symbol} @ $${filledAt}`, {
-              tradeCountInc: true,
-            });
-            addSystemLog('INFO', 'PaperEngine', `Auto-filled ${sig.action} ${simExec.filledQty} ${sig.symbol}`, sig.reason);
+            if (sig.action === 'BUY') {
+              entriesPlacedThisCycle++;
+              entriesToday++;
+            } else if ('closedTrade' in fillRes && fillRes.closedTrade) {
+              exitsCount++;
+              this.maybeTriggerLearning(styleCfg, fillRes.closedTrade.id);
+            }
+            this.setState(
+              'POSITION_OPEN',
+              `[${styleLabel}] Filled ${sig.action} ${execQty} ${sig.symbol} @ $${filledAt} (~$${(execQty * Number(filledAt)).toFixed(0)})`,
+              { tradeCountInc: sig.action === 'BUY' }
+            );
+            addSystemLog(
+              'INFO',
+              'PaperEngine',
+              `Auto-filled ${sig.action} ${execQty} ${sig.symbol} [${styleLabel}]`,
+              `Notional ~$${(execQty * Number(filledAt)).toFixed(2)} · TP $${sig.takeProfit ?? '-'} · SL $${sig.stopLoss ?? '-'}`
+            );
             await dispatchNotification({
               severity: 'info',
-              title: `Bot ${sig.action}: ${sig.symbol}`,
-              message: `${simExec.filledQty} @ $${filledAt} (${sig.strategyName})`,
+              title: `Bot ${sig.action}: ${sig.symbol} (${styleLabel})`,
+              message: `${execQty} @ $${filledAt} (~$${(execQty * Number(filledAt)).toFixed(0)})`,
               symbol: sig.symbol,
             });
           }
         }
       }
 
-      // Evaluate Strategy Health & Drift across enabled strategies
+      // 7. Evaluate Strategy Health & Drift across enabled base strategies
       const curAcct = getPaperAccountSummary();
       for (const st of strategies) {
         const stTrades = db
@@ -710,7 +1327,7 @@ class AutomatedBotEngine {
         }
       }
 
-      // Evaluate User Alerts
+      // 8. Evaluate User Alerts
       await this.evaluateAlerts(scanRes.items || [], getPaperAccountSummary());
 
       const finishedAt = new Date().toISOString();
@@ -727,34 +1344,35 @@ class AutomatedBotEngine {
         signalsCount,
         ordersPlaced,
         vetoedCount,
-        `Scanned ${scannedCount} assets, ${signalsCount} signals, ${ordersPlaced} paper fills, ${vetoedCount} risk vetoes.`
+        `[${styleLabel}] Scanned ${scannedCount} assets, ${signalsCount} candidates, ${entriesPlacedThisCycle} entries, ${exitsCount} exits, ${vetoedCount} vetoes.`
       );
 
       // Update today's snapshot
       const postAcct = getPaperAccountSummary();
-      const todayKey = new Date().toISOString().slice(0, 10);
       db.prepare(`
         INSERT INTO portfolio_snapshots (id, account_id, date, equity, cash, daily_pnl, is_simulated)
         VALUES (?, 'paper_primary', ?, ?, ?, ?, 1)
         ON CONFLICT(account_id, date) DO UPDATE SET equity = excluded.equity, cash = excluded.cash, daily_pnl = excluded.daily_pnl
       `).run(`snap_${todayKey}`, todayKey, postAcct.totalEquity, postAcct.cashBalance, postAcct.dailyPnl);
 
+      const postPerf = getDailyBudgetPerformance(styleCfg.capitalBudgetUsd);
       if (this.timer) {
         this.setState(
           postAcct.positions.length > 0 ? 'MANAGING_POSITION' : 'SCANNING',
-          `Last scan complete (${signalsCount} signals, ${ordersPlaced} fills, ${vetoedCount} vetoes). Waiting for next cycle.`,
+          `[${styleLabel}] $${postPerf.deployedUsd.toFixed(0)}/$${styleCfg.capitalBudgetUsd} deployed · Today ${postPerf.today.netPnl >= 0 ? '+' : ''}$${postPerf.today.netPnl.toFixed(2)} (${postPerf.today.roiOnBudgetPct >= 0 ? '+' : ''}${postPerf.today.roiOnBudgetPct}%) · Next scan in ${intervalSec}s`,
           { lastScanAt: finishedAt, nextScanAt }
         );
       } else {
-        this.setState('STOPPED', `Manual scan complete (${signalsCount} signals, ${ordersPlaced} fills).`, {
-          lastScanAt: finishedAt,
-          nextScanAt: null,
-        });
+        this.setState(
+          'STOPPED',
+          `[${styleLabel}] Manual scan complete (${signalsCount} candidates, ${ordersPlaced} fills, ${exitsCount} exits).`,
+          { lastScanAt: finishedAt, nextScanAt: null }
+        );
       }
 
       this.broadcaster('market:update', {
         account: postAcct,
-        scanSummary: { scannedCount, signalsCount, ordersPlaced, vetoedCount, timestamp: finishedAt },
+        scanSummary: { scannedCount, signalsCount, ordersPlaced, exitsCount, vetoedCount, style: activeStyle, timestamp: finishedAt },
       });
     } catch (err: any) {
       addSystemLog('ERROR', 'BotEngine', 'Bot cycle encountered error', err.message);
@@ -771,7 +1389,6 @@ class AutomatedBotEngine {
 
     const nowMs = Date.now();
     for (const al of alerts) {
-      // Throttle repeat alerts to once every 15 minutes
       if (al.last_triggered_at && nowMs - new Date(al.last_triggered_at).getTime() < 15 * 60000) {
         continue;
       }
