@@ -179,6 +179,7 @@ def evaluate_strategy_on_bars(
     bars: List[Dict[str, Any]],
     benchmark_bars: Optional[List[Dict[str, Any]]] = None,
     has_open_position: bool = False,
+    precomputed_ind: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate a strategy purely on the provided historical bars slice (no look-ahead)."""
     if len(bars) < 35:
@@ -196,8 +197,11 @@ def evaluate_strategy_on_bars(
     highs = [float(b["high"]) for b in bars]
     last_close = closes[-1]
 
-    bench_closes = [float(b["close"]) for b in benchmark_bars] if benchmark_bars else None
-    ind = compute_all_indicators(bars, bench_closes)
+    if precomputed_ind is not None:
+        ind = precomputed_ind
+    else:
+        bench_closes = [float(b["close"]) for b in benchmark_bars] if benchmark_bars else None
+        ind = compute_all_indicators(bars, bench_closes)
     atr_val = float(ind.get("atr14") or (last_close * 0.02))
 
     sl_pct = float(params.get("stopLossPct", 3.5)) / 100.0

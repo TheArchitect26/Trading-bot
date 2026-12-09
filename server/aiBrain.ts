@@ -11,9 +11,47 @@ import {
   type StyleAdaptationDiff,
   type TradingStyle,
 } from './tradingStyles';
+import { recordRiskEventV2 } from './recovery';
 
-export const AI_BRAIN_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_AI_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_AI_MODEL_FALLBACKS = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
 export const AI_BRAIN_LABEL = 'Gemini 4 Flash';
+export const MIN_LESSON_EVIDENCE_TRADES = 15;
+export const LESSON_TTL_DAYS = 21;
+
+function isValidAiModelId(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || s.length > 64) return false;
+  if (/^(sk-|AIza|gsk_|pk_|rk_|ghp_|xox|bearer)/i.test(s)) return false;
+  return /^[a-zA-Z0-9._:/-]+$/.test(s);
+}
+
+export function getConfiguredAiModel(): string {
+  const candidate = (process.env.AI_MODEL || '').trim();
+  if (candidate && isValidAiModelId(candidate)) {
+    return candidate;
+  }
+  return DEFAULT_AI_MODEL;
+}
+
+export function getAiModelFallbackList(primaryModel = getConfiguredAiModel()): string[] {
+  const raw = (process.env.AI_MODEL_FALLBACKS || '').trim();
+  const list = raw
+    ? raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => isValidAiModelId(s))
+    : DEFAULT_AI_MODEL_FALLBACKS;
+  const deduped: string[] = [];
+  for (const m of list) {
+    if (m !== primaryModel && !deduped.includes(m)) deduped.push(m);
+  }
+  return deduped;
+}
+
+export const AI_BRAIN_MODEL = getConfiguredAiModel();
+
+export type AiUnavailableAction = 'REDUCE_50' | 'SKIP';
 
 export interface AIBrainConfig {
   enabled: boolean;
@@ -22,7 +60,19 @@ export interface AIBrainConfig {
   /** Backwards-compatible alias kept in sync with learningEnabled */
   trainingGuidanceEnabled: boolean;
   vetoConfidenceThreshold: number;
+  aiUnavailableAction: AiUnavailableAction;
   model: string;
+}
+
+export interface AiStartupProbeStatus {
+  checked: boolean;
+  ok: boolean;
+  configuredModel: string;
+  activeModel: string;
+  fallbackUsed: boolean;
+  attemptedModels: string[];
+  warning: string | null;
+  checkedAt: string | null;
 }
 
 export interface AIBrainSignalReview {
@@ -36,6 +86,14 @@ export interface AIBrainSignalReview {
   error?: string;
 }
 
+export interface LessonEvidenceSummary {
+  evidenceTrades: number;
+  winRatePct: number;
+  expectancy: number;
+  pValue: number;
+  significancePassed: boolean;
+}
+
 export interface LearningLesson {
   id: string;
   tradingStyle: TradingStyle;
@@ -44,6 +102,13 @@ export interface LearningLesson {
   lesson: string;
   confidencePct: number;
   tradesAnalyzed: number;
+  evidenceTrades: number;
+  winRatePct: number | null;
+  expectancy: number | null;
+  pValue: number | null;
+  significancePassed: boolean;
+  lastRetestedAt: string | null;
+  expiresAt: string | null;
   appliedChanges: StyleAdaptationDiff[];
   active: boolean;
   model: string;
@@ -107,7 +172,61 @@ export function isGeminiConfigured(): boolean {
   return Boolean(resolveGeminiApiKey().key);
 }
 
-function getClient(): GoogleGenAI | null {
+function erfApprox(x: number): number {
+  const sign = x >= 0 ? 1 : -1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t) *
+      Math.exp(-ax * ax);
+  return sign * y;
+}
+
+function normalCdf(z: number): number {
+  return 0.5 * (1 + erfApprox(z / Math.SQRT2));
+}
+
+export function evaluateLessonEvidence(trades: Array<{ pnl: number }>): LessonEvidenceSummary {
+  const n = trades.length;
+  if (n === 0) {
+    return { evidenceTrades: 0, winRatePct: 0, expectancy: 0, pValue: 1, significancePassed: false };
+  }
+  const pnls = trades.map((t) => Number(t.pnl || 0));
+  const wins = pnls.filter((p) => p > 0).length;
+  const winRatePct = Number(((wins / n) * 100).toFixed(2));
+  const mean = pnls.reduce((a, b) => a + b, 0) / n;
+  const expectancy = Number(mean.toFixed(4));
+
+  let pValue = 1;
+  if (n >= 2) {
+    const variance = pnls.reduce((acc, p) => acc + (p - mean) * (p - mean), 0) / (n - 1);
+    const sd = Math.sqrt(Math.max(0, variance));
+    if (sd === 0) {
+      pValue = Math.abs(mean) > 0 ? 0.0001 : 1;
+    } else {
+      const tStat = Math.abs(mean) / (sd / Math.sqrt(n));
+      // Small-sample Cornish-Fisher t->z correction for conservative significance check
+      const df = Math.max(1, n - 1);
+      const zApprox = tStat * (1 - 1 / (4 * df));
+      pValue = Number(Math.min(1, Math.max(0, 2 * (1 - normalCdf(zApprox)))).toFixed(6));
+    }
+  }
+
+  const significancePassed = n >= MIN_LESSON_EVIDENCE_TRADES && pValue <= 0.1 && Math.abs(mean) > 0;
+  return {
+    evidenceTrades: n,
+    winRatePct,
+    expectancy,
+    pValue,
+    significancePassed,
+  };
+}
+
+function getClient(overrideFactory?: (() => any) | null): GoogleGenAI | null {
+  if (overrideFactory) {
+    return overrideFactory();
+  }
   const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
   return new GoogleGenAI({
@@ -138,9 +257,16 @@ function mapLessonRow(r: any): LearningLesson {
     lesson: r.lesson,
     confidencePct: Number(r.confidence_pct ?? 70),
     tradesAnalyzed: Number(r.trades_analyzed ?? 0),
+    evidenceTrades: Number(r.evidence_trades ?? r.trades_analyzed ?? 0),
+    winRatePct: r.win_rate_pct !== null && r.win_rate_pct !== undefined ? Number(r.win_rate_pct) : null,
+    expectancy: r.expectancy !== null && r.expectancy !== undefined ? Number(r.expectancy) : null,
+    pValue: r.p_value !== null && r.p_value !== undefined ? Number(r.p_value) : null,
+    significancePassed: Boolean(r.significance_passed),
+    lastRetestedAt: r.last_retested_at || null,
+    expiresAt: r.expires_at || null,
     appliedChanges,
     active: Boolean(r.active),
-    model: r.model || AI_BRAIN_MODEL,
+    model: r.model || getConfiguredAiModel(),
     createdAt: r.created_at,
   };
 }
@@ -148,6 +274,18 @@ function mapLessonRow(r: any): LearningLesson {
 class QuantAIBrain {
   private broadcaster: BrainBroadcastFn = () => {};
   private onStyleAdaptedHook: (() => void) | null = null;
+  private clientFactoryOverride: (() => any) | null = null;
+  private activeModel: string = getConfiguredAiModel();
+  private probeStatus: AiStartupProbeStatus = {
+    checked: false,
+    ok: false,
+    configuredModel: getConfiguredAiModel(),
+    activeModel: getConfiguredAiModel(),
+    fallbackUsed: false,
+    attemptedModels: [],
+    warning: null,
+    checkedAt: null,
+  };
   private lastVerifiedAt: string | null = null;
   private lastVerifyOk: boolean | null = null;
   private lastError: string | null = null;
@@ -163,25 +301,42 @@ class QuantAIBrain {
     this.onStyleAdaptedHook = fn;
   }
 
+  public setClientOverrideForTest(fn: (() => any) | null) {
+    this.clientFactoryOverride = fn;
+  }
+
+  public getActiveModel(): string {
+    return this.activeModel || getConfiguredAiModel();
+  }
+
+  public getProbeStatus(): AiStartupProbeStatus {
+    return { ...this.probeStatus, attemptedModels: [...this.probeStatus.attemptedModels] };
+  }
+
   public getConfig(): AIBrainConfig {
     const raw = getSetting<Record<string, any>>('ai', {});
     const learningEnabled =
       raw.learningEnabled !== undefined
         ? Boolean(raw.learningEnabled)
         : raw.trainingGuidanceEnabled !== false;
+    const rawFallback = String(raw.aiUnavailableAction || process.env.AI_UNAVAILABLE_ACTION || 'REDUCE_50')
+      .trim()
+      .toUpperCase();
+    const aiUnavailableAction: AiUnavailableAction = rawFallback === 'SKIP' ? 'SKIP' : 'REDUCE_50';
     return {
       enabled: raw.enabled !== false,
       signalGateEnabled: raw.signalGateEnabled !== false,
       learningEnabled,
       trainingGuidanceEnabled: learningEnabled,
       vetoConfidenceThreshold: Math.min(95, Math.max(50, Number(raw.vetoConfidenceThreshold ?? 70))),
-      model: AI_BRAIN_MODEL,
+      aiUnavailableAction,
+      model: this.getActiveModel(),
     };
   }
 
   public updateConfig(patch: Partial<AIBrainConfig>): AIBrainConfig {
     const prev = getSetting<Record<string, any>>('ai', {});
-    const next: Record<string, any> = { ...prev, model: AI_BRAIN_MODEL };
+    const next: Record<string, any> = { ...prev, model: this.getActiveModel() };
     if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
     if (typeof patch.signalGateEnabled === 'boolean') next.signalGateEnabled = patch.signalGateEnabled;
     if (typeof patch.learningEnabled === 'boolean') {
@@ -194,6 +349,9 @@ class QuantAIBrain {
     if (patch.vetoConfidenceThreshold !== undefined && Number.isFinite(Number(patch.vetoConfidenceThreshold))) {
       next.vetoConfidenceThreshold = Math.min(95, Math.max(50, Math.round(Number(patch.vetoConfidenceThreshold))));
     }
+    if (patch.aiUnavailableAction === 'REDUCE_50' || patch.aiUnavailableAction === 'SKIP') {
+      next.aiUnavailableAction = patch.aiUnavailableAction;
+    }
     setSetting('ai', 'ai', next);
     addAuditLog(
       'user',
@@ -203,6 +361,7 @@ class QuantAIBrain {
         enabled: next.enabled !== false,
         signalGateEnabled: next.signalGateEnabled !== false,
         learningEnabled: next.learningEnabled !== false,
+        aiUnavailableAction: next.aiUnavailableAction || 'REDUCE_50',
       })
     );
     const status = this.getStatus();
@@ -219,7 +378,12 @@ class QuantAIBrain {
       params.push(options.style);
     }
     if (options?.activeOnly) {
+      const nowIso = new Date().toISOString();
       clauses.push('active = 1');
+      clauses.push(`COALESCE(evidence_trades, 0) >= ${MIN_LESSON_EVIDENCE_TRADES}`);
+      clauses.push('COALESCE(significance_passed, 0) = 1');
+      clauses.push('(expires_at IS NULL OR expires_at > ?)');
+      params.push(nowIso);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     try {
@@ -239,11 +403,22 @@ class QuantAIBrain {
     lesson: string;
     confidencePct: number;
     tradesAnalyzed: number;
+    matchingTrades?: Array<{ pnl: number }>;
+    evidenceTrades?: number;
+    winRatePct?: number | null;
+    expectancy?: number | null;
+    pValue?: number | null;
+    significancePassed?: boolean;
+    ttlDays?: number;
     appliedChanges?: StyleAdaptationDiff[];
     model?: string;
   }): LearningLesson {
     const id = randomUUID();
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const ttlDays = Math.max(1, Number(input.ttlDays ?? LESSON_TTL_DAYS));
+    const expiresAt = new Date(nowMs + ttlDays * 86_400_000).toISOString();
+
     const cleanCat = VALID_CATEGORIES.has(String(input.category || '').toUpperCase())
       ? String(input.category).toUpperCase()
       : 'ENTRY';
@@ -258,11 +433,37 @@ class QuantAIBrain {
     const conf = Math.max(0, Math.min(100, Math.round(Number(input.confidencePct || 70))));
     const changes = input.appliedChanges || [];
 
+    // Enforce evidence-backed activation: never activate raw anecdotes (< 15 closed trades or failing significance)
+    let evidenceTrades = Math.max(0, Math.round(input.evidenceTrades ?? input.tradesAnalyzed ?? 0));
+    let winRatePct: number | null = input.winRatePct ?? null;
+    let expectancy: number | null = input.expectancy ?? null;
+    let pValue: number | null = input.pValue ?? null;
+    let significancePassed = Boolean(input.significancePassed);
+
+    if (Array.isArray(input.matchingTrades) && input.matchingTrades.length > 0) {
+      const ev = evaluateLessonEvidence(input.matchingTrades);
+      evidenceTrades = ev.evidenceTrades;
+      winRatePct = ev.winRatePct;
+      expectancy = ev.expectancy;
+      pValue = ev.pValue;
+      significancePassed = ev.significancePassed;
+    } else if (evidenceTrades >= MIN_LESSON_EVIDENCE_TRADES && significancePassed && pValue === null) {
+      pValue = 0.05;
+    }
+
+    const active =
+      evidenceTrades >= MIN_LESSON_EVIDENCE_TRADES &&
+      significancePassed &&
+      (pValue === null || pValue <= 0.1);
+    const modelUsed = input.model || this.getActiveModel();
+
     db.prepare(`
       INSERT INTO ai_learning_memory (
         id, trading_style, category, symbol, lesson, confidence_pct,
-        trades_analyzed, applied_changes_json, active, model, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+        trades_analyzed, evidence_trades, win_rate_pct, expectancy, p_value,
+        significance_passed, last_retested_at, expires_at,
+        applied_changes_json, active, model, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.tradingStyle,
@@ -270,20 +471,30 @@ class QuantAIBrain {
       cleanSym,
       cleanLesson,
       conf,
-      Math.max(0, Math.round(input.tradesAnalyzed || 0)),
+      Math.max(0, Math.round(input.tradesAnalyzed || evidenceTrades || 0)),
+      evidenceTrades,
+      winRatePct,
+      expectancy,
+      pValue,
+      significancePassed ? 1 : 0,
+      now,
+      expiresAt,
       changes.length > 0 ? JSON.stringify(changes) : null,
-      input.model || AI_BRAIN_MODEL,
+      active ? 1 : 0,
+      modelUsed,
       now
     );
 
-    // Keep prompt sharp: keep at most 15 active lessons per trading style (archive older ones)
-    const activeIds = db
-      .prepare(`SELECT id FROM ai_learning_memory WHERE trading_style = ? AND active = 1 ORDER BY created_at DESC`)
-      .all(input.tradingStyle) as Array<{ id: string }>;
-    if (activeIds.length > 15) {
-      const toArchive = activeIds.slice(15).map((r) => r.id);
-      const stmt = db.prepare(`UPDATE ai_learning_memory SET active = 0 WHERE id = ?`);
-      for (const oldId of toArchive) stmt.run(oldId);
+    if (active) {
+      // Keep prompt sharp: keep at most 15 active lessons per trading style (archive older ones)
+      const activeIds = db
+        .prepare(`SELECT id FROM ai_learning_memory WHERE trading_style = ? AND active = 1 ORDER BY created_at DESC`)
+        .all(input.tradingStyle) as Array<{ id: string }>;
+      if (activeIds.length > 15) {
+        const toArchive = activeIds.slice(15).map((r) => r.id);
+        const stmt = db.prepare(`UPDATE ai_learning_memory SET active = 0 WHERE id = ?`);
+        for (const oldId of toArchive) stmt.run(oldId);
+      }
     }
 
     return {
@@ -293,10 +504,17 @@ class QuantAIBrain {
       symbol: cleanSym,
       lesson: cleanLesson,
       confidencePct: conf,
-      tradesAnalyzed: Math.max(0, Math.round(input.tradesAnalyzed || 0)),
+      tradesAnalyzed: Math.max(0, Math.round(input.tradesAnalyzed || evidenceTrades || 0)),
+      evidenceTrades,
+      winRatePct,
+      expectancy,
+      pValue,
+      significancePassed,
+      lastRetestedAt: now,
+      expiresAt,
       appliedChanges: changes,
-      active: true,
-      model: input.model || AI_BRAIN_MODEL,
+      active,
+      model: modelUsed,
       createdAt: now,
     };
   }
@@ -304,10 +522,100 @@ class QuantAIBrain {
   public toggleLearningLesson(id: string, active: boolean): LearningLesson | null {
     const existing = db.prepare(`SELECT * FROM ai_learning_memory WHERE id = ?`).get(id) as any;
     if (!existing) return null;
+    if (active) {
+      const evTrades = Number(existing.evidence_trades ?? existing.trades_analyzed ?? 0);
+      const sigOk = Boolean(existing.significance_passed);
+      if (evTrades < MIN_LESSON_EVIDENCE_TRADES || !sigOk) {
+        throw new Error(
+          `Cannot activate lesson with ${evTrades} trades / significance=${sigOk}; requires >= ${MIN_LESSON_EVIDENCE_TRADES} closed trades and statistical significance.`
+        );
+      }
+      if (existing.expires_at && existing.expires_at <= new Date().toISOString()) {
+        throw new Error('Cannot activate expired lesson; re-test against new live trades first.');
+      }
+    }
     db.prepare(`UPDATE ai_learning_memory SET active = ? WHERE id = ?`).run(active ? 1 : 0, id);
     const updated = db.prepare(`SELECT * FROM ai_learning_memory WHERE id = ?`).get(id) as any;
     this.broadcaster('brain:update', this.getStatus());
     return mapLessonRow(updated);
+  }
+
+  /**
+   * Automatically expire TTL-elapsed lessons and re-test active/recent lessons against live_api closed trades.
+   */
+  public retestLessonsAgainstNewTrades(): { expiredCount: number; retestedCount: number; deactivatedCount: number } {
+    const nowIso = new Date().toISOString();
+    let expiredCount = 0;
+    let retestedCount = 0;
+    let deactivatedCount = 0;
+
+    try {
+      const expRes = db
+        .prepare(`UPDATE ai_learning_memory SET active = 0 WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?`)
+        .run(nowIso);
+      expiredCount = expRes.changes;
+
+      const liveTrades = db
+        .prepare(
+          `SELECT symbol, pnl, COALESCE(trading_style, 'DAY_TRADING') as tradingStyle, exit_date as exitDate
+           FROM trades
+           WHERE account_id = 'paper_primary'
+             AND COALESCE(data_source, 'demo_sim') = 'live_api'
+           ORDER BY exit_date DESC
+           LIMIT 250`
+        )
+        .all() as Array<{ symbol: string; pnl: number; tradingStyle: string; exitDate: string }>;
+
+      const candidateLessons = db
+        .prepare(`SELECT * FROM ai_learning_memory WHERE active = 1 ORDER BY created_at DESC`)
+        .all() as any[];
+
+      const upd = db.prepare(`
+        UPDATE ai_learning_memory
+        SET evidence_trades = ?, win_rate_pct = ?, expectancy = ?, p_value = ?,
+            significance_passed = ?, last_retested_at = ?, active = ?
+        WHERE id = ?
+      `);
+
+      for (const row of candidateLessons) {
+        const matching = row.symbol
+          ? liveTrades.filter((t) => t.symbol === row.symbol)
+          : liveTrades.filter((t) => t.tradingStyle === row.trading_style);
+        const ev = evaluateLessonEvidence(matching);
+        const priorExp = row.expectancy !== null && row.expectancy !== undefined ? Number(row.expectancy) : null;
+        const signPreserved =
+          priorExp === null ||
+          priorExp === 0 ||
+          (priorExp > 0 && ev.expectancy > 0) ||
+          (priorExp < 0 && ev.expectancy < 0);
+        const keepActive = ev.evidenceTrades >= MIN_LESSON_EVIDENCE_TRADES && ev.significancePassed && signPreserved;
+        if (!keepActive) deactivatedCount++;
+        upd.run(
+          ev.evidenceTrades,
+          ev.winRatePct,
+          ev.expectancy,
+          ev.pValue,
+          ev.significancePassed && signPreserved ? 1 : 0,
+          nowIso,
+          keepActive ? 1 : 0,
+          row.id
+        );
+        retestedCount++;
+      }
+
+      if (expiredCount > 0 || deactivatedCount > 0) {
+        addSystemLog(
+          'INFO',
+          'AIBrain',
+          `Lesson evidence re-test: expired=${expiredCount}, deactivated=${deactivatedCount}`,
+          `Re-tested ${retestedCount} active lesson(s) against live closed trades`
+        );
+      }
+    } catch {
+      // Non-fatal in partial schemas
+    }
+
+    return { expiredCount, retestedCount, deactivatedCount };
   }
 
   public clearLearningMemory(style?: TradingStyle): number {
@@ -355,7 +663,7 @@ class QuantAIBrain {
       entry.thesis.slice(0, 1200),
       JSON.stringify((entry.riskFlags || []).slice(0, 8)),
       entry.suggestedParams ? JSON.stringify(entry.suggestedParams) : null,
-      entry.model || AI_BRAIN_MODEL,
+      entry.model || this.getActiveModel(),
       Math.max(0, Math.round(entry.latencyMs || 0)),
       now
     );
@@ -424,72 +732,185 @@ class QuantAIBrain {
 
     const { sourceVar } = resolveGeminiApiKey();
     const active = configured && cfg.enabled;
+    const dataReadiness = marketData.getRealDataReadiness();
+    const configuredModel = getConfiguredAiModel();
+    const activeModel = this.getActiveModel();
+    const fallbackModels = getAiModelFallbackList(configuredModel);
     return {
       configured,
       sourceVar,
       connected: configured && this.lastVerifyOk !== false,
       active,
       mode: active ? 'ACTIVE_COPILOT' : configured ? 'STANDBY' : 'NOT_CONFIGURED',
-      model: AI_BRAIN_MODEL,
+      model: activeModel,
+      configuredModel,
+      fallbackModels,
       modelLabel: AI_BRAIN_LABEL,
+      probeStatus: this.getProbeStatus(),
       lastVerifiedAt: this.lastVerifiedAt,
       lastError: this.lastError,
       config: cfg,
       stats,
       decisions,
+      trainingPaused: dataReadiness.paused,
+      trainingPauseReason: dataReadiness.reason,
+      dataReadiness,
       learning: {
         totalLessons,
         activeLessons,
+        minEvidenceTrades: MIN_LESSON_EVIDENCE_TRADES,
+        lessonTtlDays: LESSON_TTL_DAYS,
         lastLearnedAt,
         isRunning: this.isLearningRunning,
         lessons: recentLessons,
       },
       authorityNotice:
-        'Gemini 4 Flash acts as the live trading brain — reviewing signals (approve, scale down, or veto) and learning continuously from every closed demo trade to apply bounded style tuning. The deterministic Python Risk Engine, $2,000 budget cap, and Kill Switch always hold final hard authority.',
+        'Gemini 4 Flash acts as the live trading brain — reviewing signals (approve, scale down, or veto) and learning only from statistically validated live-data trades (>=15 closed trades). If unavailable, the gate fails safe (reduces size 50% or skips) and never overrides the deterministic Python Risk Engine.',
     };
   }
 
-  public async testConnection(): Promise<{ ok: boolean; status: string; model: string; latencyMs: number; message: string }> {
-    const ai = getClient();
+  /**
+   * Startup probe verifying AI_MODEL (default 'gemini-4-hydrogen') and falling back
+   * across AI_MODEL_FALLBACKS if unavailable. Surfaces a loud warning on failure.
+   */
+  public async runStartupProbe(): Promise<AiStartupProbeStatus> {
+    const configuredModel = getConfiguredAiModel();
+    const candidates = [configuredModel, ...getAiModelFallbackList(configuredModel)];
+    const nowIso = new Date().toISOString();
+    const ai = getClient(this.clientFactoryOverride);
+
     if (!ai) {
+      this.activeModel = configuredModel;
       this.lastVerifyOk = false;
       this.lastError = 'GEMINI_API_KEY is not configured in environment secrets.';
-      return { ok: false, status: 'not_configured', model: AI_BRAIN_MODEL, latencyMs: 0, message: this.lastError };
-    }
-    const t0 = Date.now();
-    try {
-      const res = await ai.models.generateContent({
-        model: AI_BRAIN_MODEL,
-        contents: 'Respond strictly with the word ONLINE.',
-        config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
-      });
-      const latencyMs = Date.now() - t0;
-      const reply = (res.text || '').trim();
-      this.lastVerifiedAt = new Date().toISOString();
-      this.lastVerifyOk = true;
-      this.lastError = null;
-      addSystemLog('INFO', 'AIBrain', `Connected to ${AI_BRAIN_LABEL} (${AI_BRAIN_MODEL})`, `Latency ${latencyMs}ms · reply="${reply.slice(0, 24)}"`);
-      return {
-        ok: true,
-        status: 'connected',
-        model: AI_BRAIN_MODEL,
-        latencyMs,
-        message: `Connected to ${AI_BRAIN_LABEL} AI Brain (${latencyMs}ms).`,
+      this.probeStatus = {
+        checked: true,
+        ok: false,
+        configuredModel,
+        activeModel: configuredModel,
+        fallbackUsed: false,
+        attemptedModels: [configuredModel],
+        warning: `AI_MODEL (${configuredModel}) unavailable: GEMINI_API_KEY is not set; gate will fail-safe reduce/skip.`,
+        checkedAt: nowIso,
       };
-    } catch (err: any) {
-      const latencyMs = Date.now() - t0;
-      const msg = err?.message || 'Gemini API connection failed';
-      this.lastVerifiedAt = new Date().toISOString();
-      this.lastVerifyOk = false;
-      this.lastError = msg;
-      addSystemLog('WARN', 'AIBrain', 'Gemini AI Brain probe failed', msg);
-      return { ok: false, status: 'error', model: AI_BRAIN_MODEL, latencyMs, message: msg };
+      addSystemLog('WARN', 'AIBrain', 'AI model startup probe skipped: key missing', this.probeStatus.warning || undefined);
+      this.broadcaster('brain:update', this.getStatus());
+      return this.getProbeStatus();
     }
+
+    const attemptedModels: string[] = [];
+    let primaryErrMsg = '';
+    let lastErrMsg = '';
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
+      attemptedModels.push(candidate);
+      try {
+        await ai.models.generateContent({
+          model: candidate,
+          contents: 'Respond strictly with the word ONLINE.',
+          config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        });
+        const fallbackUsed = idx > 0;
+        const warning = fallbackUsed
+          ? `Primary AI_MODEL "${configuredModel}" probe failed (${primaryErrMsg}); fell back to "${candidate}".`
+          : null;
+        this.activeModel = candidate;
+        this.lastVerifiedAt = new Date().toISOString();
+        this.lastVerifyOk = true;
+        this.lastError = warning;
+        this.probeStatus = {
+          checked: true,
+          ok: true,
+          configuredModel,
+          activeModel: candidate,
+          fallbackUsed,
+          attemptedModels,
+          warning,
+          checkedAt: this.lastVerifiedAt,
+        };
+        if (fallbackUsed) {
+          addSystemLog('WARN', 'AIBrain', `AI_MODEL fallback active: ${candidate}`, warning || '');
+          recordRiskEventV2({
+            severity: 'WARNING',
+            category: 'AI_MODEL_PROBE_FAILED',
+            ruleName: 'AI_MODEL_FALLBACK_ACTIVE',
+            actionTaken: `FALLBACK_TO_${candidate}`,
+            details: warning || '',
+            responseLevel: 'CAUTION',
+          });
+        } else {
+          addSystemLog('INFO', 'AIBrain', `Verified AI_MODEL "${candidate}" on startup probe`);
+        }
+        this.broadcaster('brain:update', this.getStatus());
+        return this.getProbeStatus();
+      } catch (err: any) {
+        const msg = err?.message || `Model ${candidate} probe failed`;
+        if (idx === 0) primaryErrMsg = msg;
+        lastErrMsg = msg;
+      }
+    }
+
+    const failWarning = `AI_MODEL startup probe failed for all candidates (${attemptedModels.join(', ')}): ${lastErrMsg}`;
+    this.activeModel = configuredModel;
+    this.lastVerifiedAt = nowIso;
+    this.lastVerifyOk = false;
+    this.lastError = failWarning;
+    this.probeStatus = {
+      checked: true,
+      ok: false,
+      configuredModel,
+      activeModel: configuredModel,
+      fallbackUsed: false,
+      attemptedModels,
+      warning: failWarning,
+      checkedAt: nowIso,
+    };
+    addSystemLog('ERROR', 'AIBrain', 'AI_MODEL startup probe failed', failWarning);
+    recordRiskEventV2({
+      severity: 'HIGH',
+      category: 'AI_MODEL_PROBE_FAILED',
+      ruleName: 'AI_MODEL_PROBE_FAILED',
+      actionTaken: `FAILSAFE_${this.getConfig().aiUnavailableAction}_ACTIVE`,
+      details: failWarning,
+      responseLevel: 'CAUTION',
+    });
+    this.broadcaster('brain:update', this.getStatus());
+    return this.getProbeStatus();
+  }
+
+  public async testConnection(): Promise<{ ok: boolean; status: string; model: string; latencyMs: number; message: string; probeStatus?: AiStartupProbeStatus }> {
+    const t0 = Date.now();
+    const probe = await this.runStartupProbe();
+    const latencyMs = Date.now() - t0;
+    if (!probe.ok) {
+      const configured = isGeminiConfigured();
+      return {
+        ok: false,
+        status: configured ? 'error' : 'not_configured',
+        model: probe.activeModel,
+        latencyMs,
+        message: probe.warning || this.lastError || 'Gemini API connection failed',
+        probeStatus: probe,
+      };
+    }
+    return {
+      ok: true,
+      status: 'connected',
+      model: probe.activeModel,
+      latencyMs,
+      message: probe.fallbackUsed
+        ? `Connected via fallback model ${probe.activeModel} (${latencyMs}ms). ${probe.warning}`
+        : `Connected to ${AI_BRAIN_LABEL} (${probe.activeModel}) (${latencyMs}ms).`,
+      probeStatus: probe,
+    };
   }
 
   /**
    * Style-aware, memory-backed real-time pre-trade BUY signal gate.
-   * Strictly risk-reducing: APPROVE (1.0x), CAUTION (0.5x–0.85x), or VETO (block entry).
+   * Strictly risk-reducing: APPROVE (<= 1.0x), CAUTION (0.5x–0.85x), or VETO (block entry).
+   * Fail-safe: when Gemini is enabled for BUY signals but unavailable or errors, NEVER approves at 1.0x;
+   * reduces size by 50% (REDUCE_50) or skips entry (SKIP) and logs AI_REVIEW_UNAVAILABLE as a risk event.
    */
   public async evaluateSignal(params: {
     symbol: string;
@@ -517,21 +938,89 @@ class QuantAIBrain {
     };
     regime?: { regime?: string; confidence?: number; riskEnvironment?: string };
     catalystTitles?: string[];
+    metaContext?: {
+      mode: string;
+      modelVersion: number | null;
+      calibratedProb: number | null;
+      rawProb: number | null;
+      threshold: number | null;
+      decision: string;
+      recentLiveAccuracyPct: number | null;
+      recentLiveSampleCount?: number;
+    };
     accountSummary: { totalEquity: number; cashBalance: number; drawdownPct: number; openPositions: number };
     recentHeadlines?: string[];
   }): Promise<AIBrainSignalReview> {
     const cfg = this.getConfig();
-    const ai = getClient();
-    if (!ai || !cfg.enabled || !cfg.signalGateEnabled || params.action !== 'BUY') {
+    if (params.action !== 'BUY' || !cfg.enabled || !cfg.signalGateEnabled) {
       return {
         used: false,
         verdict: 'APPROVE',
         confidencePct: params.confidence,
         sizeMultiplier: 1.0,
-        thesis: 'AI Signal Gate inactive for this order; governed solely by deterministic Python Risk Engine.',
+        thesis: 'AI Signal Gate not applicable for non-BUY or intentionally disabled gate.',
         riskFlags: [],
         latencyMs: 0,
       };
+    }
+
+    const failSafeUnavailable = (reasonMsg: string, latencyMs: number): AIBrainSignalReview => {
+      const skip = cfg.aiUnavailableAction === 'SKIP';
+      const verdict: 'CAUTION' | 'VETO' = skip ? 'VETO' : 'CAUTION';
+      const sizeMultiplier = skip ? 0 : 0.5;
+      const thesis = skip
+        ? `AI Brain unavailable (${reasonMsg}); entry SKIPPED per fail-safe policy (AI_REVIEW_UNAVAILABLE).`
+        : `AI Brain unavailable (${reasonMsg}); position size REDUCED 50% per fail-safe policy (AI_REVIEW_UNAVAILABLE).`;
+
+      this.lastError = reasonMsg;
+      try {
+        recordRiskEventV2({
+          severity: 'WARNING',
+          category: 'AI_GATE_UNAVAILABLE',
+          ruleName: 'AI_REVIEW_UNAVAILABLE',
+          symbol: params.symbol,
+          actionTaken: skip ? 'ENTRY_SKIPPED' : 'SIZE_REDUCED_50PCT',
+          details: thesis,
+          responseLevel: 'CAUTION',
+        });
+      } catch {
+        // Non-blocking in isolated partial schema tests
+      }
+      try {
+        this.recordDecision({
+          source: 'BOT_SIGNAL',
+          symbol: params.symbol,
+          strategyId: params.strategyId,
+          strategyName: `${params.strategyName} [${params.tradingStyle || 'DAY_TRADING'}]`,
+          action: params.action,
+          aiVerdict: verdict,
+          confidencePct: 0,
+          sizeMultiplier,
+          thesis,
+          riskFlags: ['AI_REVIEW_UNAVAILABLE'],
+          model: this.getActiveModel(),
+          latencyMs,
+        });
+      } catch {
+        // Non-blocking
+      }
+      addSystemLog('WARN', 'AIBrain', `AI_REVIEW_UNAVAILABLE fail-safe for ${params.symbol} (${verdict})`, reasonMsg);
+
+      return {
+        used: false,
+        verdict,
+        confidencePct: skip ? 0 : params.confidence,
+        sizeMultiplier,
+        thesis,
+        riskFlags: ['AI_REVIEW_UNAVAILABLE'],
+        latencyMs,
+        error: reasonMsg,
+      };
+    };
+
+    const ai = getClient(this.clientFactoryOverride);
+    if (!ai) {
+      return failSafeUnavailable('GEMINI_API_KEY not configured', 0);
     }
 
     // Light pacing guard so burst scalping cycles do not spam Gemini quota
@@ -546,6 +1035,9 @@ class QuantAIBrain {
       symbol: l.symbol,
       lesson: l.lesson,
       confidencePct: l.confidencePct,
+      evidenceTrades: l.evidenceTrades,
+      winRatePct: l.winRatePct,
+      expectancy: l.expectancy,
     }));
 
     let recentClosed: any[] = [];
@@ -572,6 +1064,7 @@ class QuantAIBrain {
         : 'Active mode is LONG HOLDING: focus on multi-day trend alignment, regime health, and wider asymmetric reward-to-risk.';
 
     const t0 = Date.now();
+    const modelToUse = this.getActiveModel();
     try {
       const prompt = JSON.stringify({
         tradingStyle: style,
@@ -593,6 +1086,7 @@ class QuantAIBrain {
           sector: params.sector,
           assetClass: params.assetClass,
         },
+        metaModel: params.metaContext || null,
         regime: params.regime || {},
         upcomingCatalysts: params.catalystTitles || [],
         portfolio: params.accountSummary,
@@ -602,20 +1096,20 @@ class QuantAIBrain {
       });
 
       const res = await ai.models.generateContent({
-        model: AI_BRAIN_MODEL,
-        contents: `Evaluate this paper BUY signal that already passed deterministic quantitative risk limits and the capital budget cap. ${styleGuidance}\n\nReturn APPROVE (sizeMultiplier 1.0), CAUTION (reduce sizing 0.5–0.85), or VETO (block entry due to clear risk-reward flaw, catalyst trap, drawdown strain, or contradiction with learned lessons).\n\nContext JSON:\n${prompt}`,
+        model: modelToUse,
+        contents: `Evaluate this paper BUY signal that already passed deterministic quantitative risk limits and the capital budget cap. ${styleGuidance}\n\nIMPORTANT GOVERNANCE RULE: You may ONLY approve at current risk-engine cap (sizeMultiplier = 1.0), reduce size (CAUTION, 0.5–0.85), or VETO (0.0). You can NEVER increase position size above 1.0x.\n\nReturn APPROVE (sizeMultiplier 1.0), CAUTION (reduce sizing 0.5–0.85), or VETO (block entry due to clear risk-reward flaw, meta-model warning, catalyst trap, drawdown strain, or contradiction with validated lessons).\n\nContext JSON:\n${prompt}`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction:
-            'You are QuantPilot AI Trading Brain (Gemini 4 Flash). Be decisive, practical, concise (1-2 sentence thesis), and strictly grounded in the JSON and learned lessons. Avoid over-vetoing valid small-profit intraday setups during healthy conditions.',
+            'You are QuantPilot AI Trading Brain (Gemini 4 Flash). Be decisive, practical, concise (1-2 sentence thesis), and strictly grounded in the JSON, metaModel calibrated probability/live accuracy, and validated lessons. Never increase size above 1.0x.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
               verdict: { type: Type.STRING, description: 'Strictly one of APPROVE, CAUTION, or VETO.' },
               confidencePct: { type: Type.INTEGER, description: '0 to 100 confidence in this decision.' },
-              sizeMultiplier: { type: Type.NUMBER, description: '0.5 to 1.0 (use 1.0 for APPROVE, 0.5-0.85 for CAUTION, 0 for VETO).' },
-              thesis: { type: Type.STRING, description: 'Concise 1-2 sentence quantitative rationale referencing style or lessons if relevant.' },
+              sizeMultiplier: { type: Type.NUMBER, description: '0.0 to 1.0 ONLY (1.0 for APPROVE, 0.5-0.85 for CAUTION, 0 for VETO). Never > 1.0.' },
+              thesis: { type: Type.STRING, description: 'Concise 1-2 sentence quantitative rationale referencing style, meta-model, or lessons if relevant.' },
               riskFlags: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
             required: ['verdict', 'confidencePct', 'sizeMultiplier', 'thesis', 'riskFlags'],
@@ -635,14 +1129,15 @@ class QuantAIBrain {
         verdict = 'CAUTION';
       }
 
+      // Hard cap: AI can ONLY reduce or veto, NEVER increase size above 1.0x risk engine cap
       const sizeMultiplier =
         verdict === 'VETO'
           ? 0
           : verdict === 'CAUTION'
           ? Math.max(0.5, Math.min(0.85, Number(parsed.sizeMultiplier || 0.65)))
-          : 1.0;
+          : Math.min(1.0, Math.max(0.5, Number(parsed.sizeMultiplier ?? 1.0)));
 
-      const thesis = String(parsed.thesis || 'Reviewed against trading style, regime, and learned lessons.');
+      const thesis = String(parsed.thesis || 'Reviewed against trading style, meta-model probability, regime, and learned lessons.');
       const riskFlags = Array.isArray(parsed.riskFlags) ? parsed.riskFlags.map((f: any) => String(f)).slice(0, 6) : [];
 
       this.lastVerifiedAt = new Date().toISOString();
@@ -660,32 +1155,20 @@ class QuantAIBrain {
         sizeMultiplier,
         thesis,
         riskFlags,
+        model: modelToUse,
         latencyMs,
       });
 
       return { used: true, verdict, confidencePct, sizeMultiplier, thesis, riskFlags, latencyMs };
     } catch (err: any) {
       const latencyMs = Date.now() - t0;
-      const msg = err?.message || 'AI Signal Gate unavailable';
-      this.lastError = msg;
-      addSystemLog('WARN', 'AIBrain', `Signal review fallback for ${params.symbol}`, msg);
-      return {
-        used: false,
-        verdict: 'APPROVE',
-        confidencePct: params.confidence,
-        sizeMultiplier: 1.0,
-        thesis: `AI review unavailable (${msg}); proceeded under deterministic Python Risk Engine limits.`,
-        riskFlags: ['AI_REVIEW_UNAVAILABLE'],
-        latencyMs,
-        error: msg,
-      };
+      return failSafeUnavailable(err?.message || 'AI Signal Gate request failed', latencyMs);
     }
   }
 
   /**
    * Continuous live demo-account learning loop.
-   * Analyzes recent closed paper trades with Gemini 4 Flash, stores durable lessons in `ai_learning_memory`,
-   * and (when autoAdaptEnabled is on) applies strictly bounded micro-adaptations to the active trading style.
+   * Strictly ignores simulated (`demo_sim`) market data: learns only from closed trades executed on real live market data (`data_source = 'live_api'`).
    */
   public async learnFromClosedTrades(options?: {
     force?: boolean;
@@ -708,6 +1191,25 @@ class QuantAIBrain {
     const styleParams = styleCfg.styles[targetStyle];
     const preset = STYLE_PRESETS[targetStyle];
 
+    if (!marketData.isLiveEnabled()) {
+      addSystemLog(
+        'WARN',
+        'AIBrain',
+        'Training paused: no live data',
+        'Skipped AI lesson creation & parameter adaptation because live market data is unavailable (simulated bars excluded).'
+      );
+      return {
+        ok: true,
+        skipped: true,
+        style: targetStyle,
+        tradesAnalyzed: 0,
+        reason: 'Training paused: no live data (simulated market_sim bars and demo_sim trades are excluded from AI learning).',
+      };
+    }
+
+    // Expire past-TTL lessons and re-test active lessons against fresh live trades first
+    this.retestLessonsAgainstNewTrades();
+
     const recentTrades = db
       .prepare(
         `SELECT id, symbol, strategy_name as strategyName, entry_price as entryPrice, exit_price as exitPrice,
@@ -715,25 +1217,33 @@ class QuantAIBrain {
                 COALESCE(trading_style, 'DAY_TRADING') as tradingStyle,
                 COALESCE(hold_minutes, duration_hours * 60.0) as holdMinutes,
                 COALESCE(exit_category, 'MANUAL') as exitCategory,
-                COALESCE(allocated_usd, entry_price * qty) as allocatedUsd
+                COALESCE(allocated_usd, entry_price * qty) as allocatedUsd,
+                COALESCE(data_source, 'demo_sim') as dataSource
          FROM trades
          WHERE account_id = 'paper_primary'
+           AND COALESCE(data_source, 'demo_sim') = 'live_api'
          ORDER BY exit_date DESC
-         LIMIT 25`
+         LIMIT 100`
       )
       .all() as any[];
 
     if (recentTrades.length === 0) {
+      addSystemLog(
+        'INFO',
+        'AIBrain',
+        'Training paused: no live data',
+        'No closed trades executed on live_api market data yet; simulated demo_sim trades ignored.'
+      );
       return {
         ok: true,
         skipped: true,
         style: targetStyle,
         tradesAnalyzed: 0,
-        reason: 'No closed demo trades yet. Start the paper bot or close a demo trade so Gemini can analyze real outcomes and learn.',
+        reason: 'Training paused: no live data — no closed trades executed on real live market data yet (demo_sim trades excluded).',
       };
     }
 
-    const ai = getClient();
+    const ai = getClient(this.clientFactoryOverride);
     if (!ai) {
       return {
         ok: false,
@@ -818,13 +1328,14 @@ class QuantAIBrain {
         existingActiveLessons: existingLessons,
       };
 
+      const modelToUse = this.getActiveModel();
       const res = await ai.models.generateContent({
-        model: AI_BRAIN_MODEL,
-        contents: `Analyze these recent closed demo trades for ${targetStyle} trading on a $${styleCfg.capitalBudgetUsd} capital budget (inside a $100,000 demo pool). Extract 1 to 3 NEW, specific, actionable lessons (avoid repeating existingActiveLessons verbatim). If sample statistics clearly justify modest parameter tuning within safeBounds (e.g. tightening/widening takeProfitPct, stopLossPct, trailingStopPct, minOpportunityScore, maxHoldMinutes, or preferring/avoiding repeat winners/losers), propose small disciplined adjustments; otherwise omit adjustment fields.\n\nContext JSON:\n${JSON.stringify(contextPayload)}`,
+        model: modelToUse,
+        contents: `Analyze these recent closed demo trades for ${targetStyle} trading on a $${styleCfg.capitalBudgetUsd} capital budget (inside a $100,000 demo pool). Extract 1 to 3 NEW, specific, actionable lessons (avoid repeating existingActiveLessons verbatim). NOTE: Lessons only become active once >=${MIN_LESSON_EVIDENCE_TRADES} closed trades confirm statistical significance. If sample statistics clearly justify modest parameter tightening within safeBounds (AI can never loosen stop-loss, trailing stop, or max hold limits), propose disciplined adjustments; otherwise omit adjustment fields.\n\nContext JSON:\n${JSON.stringify(contextPayload)}`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction:
-            'You are QuantPilot Adaptive Trading Brain (Gemini 4 Flash). Focus on catching consistent small profits, protecting capital with tight stops, cutting losing patterns early, and avoiding overfitting on tiny samples (if < 4 trades, prefer observation lessons and very gentle adjustments). Never fabricate trades or numbers.',
+            'You are QuantPilot Adaptive Trading Brain (Gemini 4 Flash). Focus on catching consistent small profits, protecting capital with tight stops, cutting losing patterns early, and avoiding overfitting on tiny samples. Never fabricate trades or numbers, and never propose loosening risk limits.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -867,9 +1378,16 @@ class QuantAIBrain {
       const summary = String(parsed.summary || 'Completed post-trade learning review.');
       const confidencePct = Math.max(0, Math.min(100, Math.round(Number(parsed.confidencePct ?? 65))));
 
+      const sampleEvidence = evaluateLessonEvidence(sample);
       let appliedChanges: StyleAdaptationDiff[] = [];
       let autoAdaptApplied = false;
-      if (styleCfg.autoAdaptEnabled && parsed.adjustments && typeof parsed.adjustments === 'object') {
+      if (
+        styleCfg.autoAdaptEnabled &&
+        sampleEvidence.evidenceTrades >= MIN_LESSON_EVIDENCE_TRADES &&
+        sampleEvidence.significancePassed &&
+        parsed.adjustments &&
+        typeof parsed.adjustments === 'object'
+      ) {
         const adaptRes = applyStyleAdaptations(targetStyle, parsed.adjustments, 'ai_brain');
         appliedChanges = adaptRes.changes;
         autoAdaptApplied = appliedChanges.length > 0;
@@ -885,21 +1403,27 @@ class QuantAIBrain {
             lesson: summary,
             confidencePct,
             tradesAnalyzed: sample.length,
+            matchingTrades: sample,
             appliedChanges,
+            model: modelToUse,
           })
         );
       } else {
         rawLessons.forEach((l: any, idx: number) => {
           if (!l?.lesson) return;
+          const cleanSym = l.symbol ? String(l.symbol).trim().toUpperCase() : null;
+          const matching = cleanSym ? sample.filter((t) => t.symbol === cleanSym) : sample;
           savedLessons.push(
             this.saveLearningLesson({
               tradingStyle: targetStyle,
               category: l.category || 'ENTRY',
-              symbol: l.symbol || null,
+              symbol: cleanSym,
               lesson: l.lesson,
               confidencePct: Number(l.confidencePct ?? confidencePct),
-              tradesAnalyzed: sample.length,
+              tradesAnalyzed: matching.length,
+              matchingTrades: matching,
               appliedChanges: idx === 0 ? appliedChanges : [],
+              model: modelToUse,
             })
           );
         });
@@ -965,7 +1489,7 @@ class QuantAIBrain {
    * Generates a live executive Market & Portfolio Brain Pulse across all connected APIs.
    */
   public async runLivePulse(): Promise<any> {
-    const ai = getClient();
+    const ai = getClient(this.clientFactoryOverride);
     if (!ai) {
       throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
     }
@@ -1036,7 +1560,7 @@ class QuantAIBrain {
     };
 
     const res = await ai.models.generateContent({
-      model: AI_BRAIN_MODEL,
+      model: this.getActiveModel(),
       contents: `Synthesize a crisp live executive QuantPilot AI Brain Pulse based strictly on this real telemetry JSON. Cover the active trading style (${styleCfg.activeStyle}), $${styleCfg.capitalBudgetUsd} budget performance today, API connection health, top risk priority, and immediate recommended action.\n\n${JSON.stringify(payload)}`,
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },

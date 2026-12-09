@@ -19,6 +19,12 @@ from .portfolio_intel import analyze_portfolio_intelligence
 from .drift import evaluate_strategy_drift
 from .execution_sim import simulate_execution
 from .trainer import run_training_epoch
+from .meta_model import (
+    compute_triple_barrier_label,
+    extract_feature_vector,
+    predict_meta_model,
+    train_meta_model,
+)
 
 
 def handle_request(method: str, params: Dict[str, Any]) -> Any:
@@ -220,6 +226,31 @@ def handle_request(method: str, params: Dict[str, Any]) -> Any:
 
     if method == "train_epoch":
         return run_training_epoch(params)
+
+    if method == "extract_features":
+        return extract_feature_vector(
+            bars=params.get("bars") or [],
+            benchmark_bars=params.get("benchmarkBars"),
+            symbol=str(params.get("symbol", "")),
+            sector=str(params.get("sector", "Other")),
+            timestamp=params.get("timestamp"),
+        )
+
+    if method == "triple_barrier_label":
+        return compute_triple_barrier_label(
+            bars=params.get("bars") or [],
+            entry_idx=int(params.get("entryIdx", 0)),
+            tp_pct=float(params.get("tpPct", 0.04)),
+            sl_pct=float(params.get("slPct", 0.02)),
+            horizon_bars=int(params.get("horizonBars", 10)),
+            round_trip_cost_pct=float(params.get("roundTripCostPct", 0.0015)),
+        )
+
+    if method == "meta_train":
+        return train_meta_model(params)
+
+    if method == "meta_predict":
+        return predict_meta_model(params)
 
     raise ValueError(f"Unknown method: {method}")
 

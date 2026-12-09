@@ -232,24 +232,40 @@ test('Trading styles, $2,000 USD cap, trailing stop / time-stop exits, daily ROI
     assert.deepEqual(adapt.config.styles.DAY_TRADING.preferredSymbols, ['SPY']);
     assert.equal(JSON.stringify(dbMod.getSetting('risk', {})), riskBefore);
 
-    // 10. Learning memory persistence, archive toggle, and clear
+    // 10. Learning memory persistence: anecdotes (<15 trades) stay inactive; >=15 statistically significant trades activate
+    const anecdote = brainMod.aiBrain.saveLearningLesson({
+      tradingStyle: 'DAY_TRADING',
+      category: 'EXIT',
+      symbol: 'SPY',
+      lesson: 'Single-trade anecdote should remain inactive until proven.',
+      confidencePct: 82,
+      tradesAnalyzed: 1,
+      appliedChanges: adapt.changes,
+    });
+    assert.equal(anecdote.active, false);
+    assert.equal(brainMod.aiBrain.getLearningMemory({ style: 'DAY_TRADING', activeOnly: true }).length, 0);
+
+    const provenTrades = Array.from({ length: 16 }, (_, idx) => ({ pnl: idx % 5 === 0 ? -6 : 18 }));
     const saved = brainMod.aiBrain.saveLearningLesson({
       tradingStyle: 'DAY_TRADING',
       category: 'EXIT',
       symbol: 'SPY',
       lesson: 'Lock profits at +0.9% on SPY morning pushes before mid-day fade.',
-      confidencePct: 82,
-      tradesAnalyzed: 1,
+      confidencePct: 84,
+      tradesAnalyzed: provenTrades.length,
+      matchingTrades: provenTrades,
       appliedChanges: adapt.changes,
     });
     assert.equal(saved.active, true);
+    assert.equal(saved.evidenceTrades, 16);
+    assert.equal(saved.significancePassed, true);
     assert.equal(brainMod.aiBrain.getLearningMemory({ style: 'DAY_TRADING', activeOnly: true }).length, 1);
 
     brainMod.aiBrain.toggleLearningLesson(saved.id, false);
     assert.equal(brainMod.aiBrain.getLearningMemory({ style: 'DAY_TRADING', activeOnly: true }).length, 0);
 
     const cleared = brainMod.aiBrain.clearLearningMemory('DAY_TRADING');
-    assert.equal(cleared, 1);
+    assert.equal(cleared, 2);
 
     pythonEngine.shutdown();
   } finally {

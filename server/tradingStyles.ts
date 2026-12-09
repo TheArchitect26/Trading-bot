@@ -366,14 +366,18 @@ export function applyStyleAdaptations(
   };
 
   const merged: Partial<StyleParameters> = { ...prev };
+  // One-way risk protection: AI adaptations/lessons may NEVER loosen risk limits
+  // (stopLossPct, trailingStopPct, and maxHoldMinutes cannot exceed previous values).
   if (proposed.stopLossPct !== undefined) {
-    merged.stopLossPct = stepBound(prev.stopLossPct, proposed.stopLossPct, 0.25, preset.bounds.stopLossPct, 2);
+    const stepped = stepBound(prev.stopLossPct, proposed.stopLossPct, 0.25, preset.bounds.stopLossPct, 2);
+    merged.stopLossPct = Math.min(prev.stopLossPct, stepped);
   }
   if (proposed.takeProfitPct !== undefined) {
     merged.takeProfitPct = stepBound(prev.takeProfitPct, proposed.takeProfitPct, 0.25, preset.bounds.takeProfitPct, 2);
   }
   if (proposed.trailingStopPct !== undefined) {
-    merged.trailingStopPct = stepBound(prev.trailingStopPct, proposed.trailingStopPct, 0.25, preset.bounds.trailingStopPct, 2);
+    const stepped = stepBound(prev.trailingStopPct, proposed.trailingStopPct, 0.25, preset.bounds.trailingStopPct, 2);
+    merged.trailingStopPct = Math.min(prev.trailingStopPct, stepped);
   }
   if (proposed.minOpportunityScore !== undefined) {
     const n = Number(proposed.minOpportunityScore);
@@ -383,7 +387,8 @@ export function applyStyleAdaptations(
     }
   }
   if (proposed.maxHoldMinutes !== undefined && style !== 'LONG_HOLDING') {
-    merged.maxHoldMinutes = stepBound(prev.maxHoldMinutes, proposed.maxHoldMinutes, 0.30, preset.bounds.maxHoldMinutes, 0);
+    const stepped = stepBound(prev.maxHoldMinutes, proposed.maxHoldMinutes, 0.30, preset.bounds.maxHoldMinutes, 0);
+    merged.maxHoldMinutes = Math.min(prev.maxHoldMinutes, stepped);
   }
   if (Array.isArray(proposed.preferSymbols)) {
     merged.preferredSymbols = sanitizeSymbols([...proposed.preferSymbols, ...prev.preferredSymbols], 6);

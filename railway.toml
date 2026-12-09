@@ -3,10 +3,9 @@ builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-healthcheckPath = "/healthz"
+healthcheckPath = "/readyz"
 healthcheckTimeout = 100
 restartPolicyType = "ALWAYS"
 restartPolicyMaxRetries = 10
 sleepApplication = false
 numReplicas = 1
-

@@ -600,6 +600,201 @@ export const MIGRATIONS: MigrationDef[] = [
       ensureColumn('trades', 'exit_category', `TEXT NOT NULL DEFAULT 'MANUAL'`);
     },
   },
+  {
+    version: 13,
+    name: 'v13_market_bars_and_data_gates',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS market_bars (
+          id TEXT PRIMARY KEY,
+          symbol TEXT NOT NULL,
+          timeframe TEXT NOT NULL,
+          timestamp TEXT NOT NULL,
+          open REAL NOT NULL,
+          high REAL NOT NULL,
+          low REAL NOT NULL,
+          close REAL NOT NULL,
+          volume REAL NOT NULL DEFAULT 0,
+          source TEXT NOT NULL,
+          is_simulated INTEGER NOT NULL DEFAULT 0,
+          fetched_at TEXT NOT NULL,
+          UNIQUE(symbol, timeframe, timestamp)
+        );
+        CREATE INDEX IF NOT EXISTS idx_market_bars_lookup ON market_bars(symbol, timeframe, timestamp DESC);
+
+        CREATE TABLE IF NOT EXISTS trainer_runtime_state (
+          id TEXT PRIMARY KEY,
+          status TEXT NOT NULL DEFAULT 'PAUSED_NO_LIVE_DATA',
+          paused INTEGER NOT NULL DEFAULT 1,
+          reason TEXT NOT NULL DEFAULT 'Training paused: no live data',
+          min_bars_required INTEGER NOT NULL DEFAULT 250,
+          epochs_completed INTEGER NOT NULL DEFAULT 0,
+          promotions_count INTEGER NOT NULL DEFAULT 0,
+          last_run_at TEXT,
+          next_run_at TEXT,
+          details_json TEXT NOT NULL DEFAULT '{}',
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS holdout_windows_used (
+          window_key TEXT PRIMARY KEY,
+          strategy_id TEXT NOT NULL,
+          timeframe TEXT NOT NULL,
+          start_ts TEXT NOT NULL,
+          end_ts TEXT NOT NULL,
+          used_at TEXT NOT NULL
+        );
+      `);
+
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT OR IGNORE INTO trainer_runtime_state (id, status, paused, reason, min_bars_required, epochs_completed, promotions_count, details_json, updated_at)
+        VALUES ('primary', 'PAUSED_NO_LIVE_DATA', 1, 'Training paused: no live data', 250, 0, 0, '{}', ?)
+      `).run(now);
+
+      addColumnIfMissing(db, 'trades', 'data_source', `TEXT NOT NULL DEFAULT 'demo_sim'`);
+      addColumnIfMissing(db, 'trades', 'signal_price', `REAL`);
+      addColumnIfMissing(db, 'trades', 'fill_slippage_bps', `REAL NOT NULL DEFAULT 0`);
+      addColumnIfMissing(db, 'trades', 'mae_pct', `REAL`);
+      addColumnIfMissing(db, 'trades', 'mfe_pct', `REAL`);
+      addColumnIfMissing(db, 'signals', 'data_source', `TEXT NOT NULL DEFAULT 'demo_sim'`);
+    },
+  },
+  {
+    version: 14,
+    name: 'v14_meta_labeling_and_models',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS signal_dataset (
+          id TEXT PRIMARY KEY,
+          signal_id TEXT,
+          timestamp TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          timeframe TEXT NOT NULL DEFAULT '1D',
+          strategy_id TEXT NOT NULL,
+          strategy_name TEXT NOT NULL,
+          action TEXT NOT NULL,
+          regime TEXT NOT NULL DEFAULT 'UNKNOWN',
+          sector TEXT NOT NULL DEFAULT 'Other',
+          asset_class TEXT NOT NULL DEFAULT 'stock',
+          data_source TEXT NOT NULL DEFAULT 'demo_sim',
+          entry_price REAL NOT NULL,
+          stop_loss REAL,
+          take_profit REAL,
+          features_json TEXT NOT NULL,
+          rsi14 REAL,
+          macd REAL,
+          macd_hist REAL,
+          bb_pct_b REAL,
+          bb_zscore REAL,
+          atr_pct REAL,
+          relative_volume REAL,
+          trend_strength REAL,
+          rs_vs_spy REAL,
+          ret_1d_pct REAL,
+          ret_5d_pct REAL,
+          ret_20d_pct REAL,
+          volatility_rank REAL,
+          time_of_day_hour REAL,
+          day_of_week INTEGER,
+          sector_code INTEGER,
+          risk_decision TEXT NOT NULL DEFAULT 'SKIPPED',
+          risk_approved INTEGER NOT NULL DEFAULT 0,
+          risk_notes TEXT DEFAULT '',
+          ai_verdict TEXT NOT NULL DEFAULT 'NOT_RUN',
+          ai_confidence_pct REAL,
+          outcome_status TEXT NOT NULL DEFAULT 'PENDING',
+          label INTEGER,
+          triple_barrier_outcome TEXT,
+          realized_return_pct REAL,
+          mae_pct REAL,
+          mfe_pct REAL,
+          horizon_bars INTEGER NOT NULL DEFAULT 10,
+          labelled_at TEXT,
+          meta_model_version INTEGER,
+          meta_prob_raw REAL,
+          meta_prob_calibrated REAL,
+          meta_decision TEXT,
+          kelly_fraction REAL NOT NULL DEFAULT 0,
+          baseline_return_pct REAL,
+          final_action_status TEXT NOT NULL DEFAULT 'SKIPPED',
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_signal_dataset_status ON signal_dataset(outcome_status, data_source, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_signal_dataset_symbol ON signal_dataset(symbol, timeframe, timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_signal_dataset_model ON signal_dataset(meta_model_version, outcome_status);
+
+        CREATE TABLE IF NOT EXISTS model_versions (
+          id TEXT PRIMARY KEY,
+          version INTEGER NOT NULL UNIQUE,
+          model_type TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'SHADOW',
+          train_start TEXT NOT NULL,
+          train_end TEXT NOT NULL,
+          sample_count INTEGER NOT NULL,
+          threshold REAL NOT NULL DEFAULT 0.55,
+          metrics_json TEXT NOT NULL DEFAULT '{}',
+          calibration_json TEXT NOT NULL DEFAULT '[]',
+          feature_importances_json TEXT NOT NULL DEFAULT '{}',
+          artifact_json TEXT NOT NULL DEFAULT '{}',
+          shadow_trades_evaluated INTEGER NOT NULL DEFAULT 0,
+          shadow_model_expectancy REAL NOT NULL DEFAULT 0,
+          shadow_baseline_expectancy REAL NOT NULL DEFAULT 0,
+          shadow_beats_baseline INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          activated_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_model_versions_status ON model_versions(status, version DESC);
+      `);
+    },
+  },
+  {
+    version: 15,
+    name: 'v15_challenger_and_evidence_lessons',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS strategy_challengers (
+          id TEXT PRIMARY KEY,
+          strategy_id TEXT NOT NULL,
+          strategy_name TEXT NOT NULL,
+          incumbent_version INTEGER NOT NULL DEFAULT 1,
+          candidate_version INTEGER NOT NULL DEFAULT 2,
+          candidate_label TEXT NOT NULL DEFAULT '',
+          candidate_params_json TEXT NOT NULL,
+          incumbent_params_json TEXT NOT NULL,
+          holdout_window_key TEXT,
+          validation_summary_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'CHALLENGER',
+          size_multiplier REAL NOT NULL DEFAULT 0.5,
+          min_live_trades INTEGER NOT NULL DEFAULT 20,
+          trades_completed INTEGER NOT NULL DEFAULT 0,
+          wins_count INTEGER NOT NULL DEFAULT 0,
+          challenger_pnl REAL NOT NULL DEFAULT 0,
+          incumbent_expectancy REAL NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL,
+          completed_at TEXT,
+          rollback_reason TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_strategy_challengers_active ON strategy_challengers(strategy_id, status, started_at DESC);
+      `);
+
+      addColumnIfMissing(db, 'positions', 'challenger_id', `TEXT`);
+      addColumnIfMissing(db, 'trades', 'challenger_id', `TEXT`);
+      addColumnIfMissing(db, 'signals', 'challenger_id', `TEXT`);
+
+      // Additive evidence, significance, and expiry columns for Phase 4 AI learning memory
+      addColumnIfMissing(db, 'ai_learning_memory', 'evidence_trades', `INTEGER NOT NULL DEFAULT 0`);
+      addColumnIfMissing(db, 'ai_learning_memory', 'win_rate_pct', `REAL`);
+      addColumnIfMissing(db, 'ai_learning_memory', 'expectancy', `REAL`);
+      addColumnIfMissing(db, 'ai_learning_memory', 'p_value', `REAL`);
+      addColumnIfMissing(db, 'ai_learning_memory', 'significance_passed', `INTEGER NOT NULL DEFAULT 0`);
+      addColumnIfMissing(db, 'ai_learning_memory', 'last_retested_at', `TEXT`);
+      addColumnIfMissing(db, 'ai_learning_memory', 'expires_at', `TEXT`);
+    },
+  },
 ];
 
 export function runMigrations(db: Database.Database): Array<{ version: number; name: string; appliedAt: string }> {

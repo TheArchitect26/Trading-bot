@@ -134,12 +134,11 @@ function openHealthyDatabase(targetPath: string): Database.Database {
 
 export const db = openHealthyDatabase(DB_PATH);
 
-// Server-side ephemeral key fallback if SESSION_SECRET is unset (never stored in client or repo)
+// Production requires an explicit >=32-char SESSION_SECRET so vault keys & session tokens never rotate unexpectedly
 const ENV_SESSION_SECRET = process.env.SESSION_SECRET?.trim() || '';
 if (process.env.NODE_ENV === 'production' && ENV_SESSION_SECRET.length < 32) {
-  console.warn(
-    '[Security] SESSION_SECRET is unset or shorter than 32 characters in production. ' +
-      'Set a strong 32+ char SESSION_SECRET in your host environment variables so encrypted vault keys and sign-in sessions persist safely across restarts.'
+  throw new Error(
+    '[Security] Fatal boot error: SESSION_SECRET must be set to at least 32 characters in production.'
   );
 }
 export const RUNTIME_SECRET = ENV_SESSION_SECRET || randomBytes(32).toString('hex');
@@ -782,6 +781,9 @@ export function executePaperOrderTx(params: {
   trailingStopPct?: number | null;
   maxHoldMinutes?: number | null;
   exitCategory?: string;
+  dataSource?: 'live_api' | 'demo_sim';
+  signalPrice?: number | null;
+  challengerId?: string | null;
 }) {
   const existing = db.prepare(`SELECT * FROM orders WHERE client_order_id = ?`).get(params.clientOrderId) as any;
   if (existing) {
@@ -829,6 +831,10 @@ export function executePaperOrderTx(params: {
     const baseFill = params.orderType === 'LIMIT' && params.limitPrice ? params.limitPrice : params.marketPrice;
     const slipFactor = params.side === 'BUY' ? 1 + slipBps / 10000 : 1 - slipBps / 10000;
     const fillPrice = Number((baseFill * slipFactor).toFixed(4));
+    const refSignalPrice = params.signalPrice && params.signalPrice > 0 ? Number(params.signalPrice) : Number(baseFill);
+    const fillSlippageBps =
+      refSignalPrice > 0 ? Number(((Math.abs(fillPrice - refSignalPrice) / refSignalPrice) * 10000).toFixed(2)) : 0;
+    const dataSource = params.dataSource === 'live_api' ? 'live_api' : 'demo_sim';
     const notional = params.qty * fillPrice;
     const fee = Number((notional * (feeBps / 10000)).toFixed(2));
     const slippageCost = Number((Math.abs(fillPrice - baseFill) * params.qty).toFixed(2));
@@ -850,6 +856,9 @@ export function executePaperOrderTx(params: {
       exitReason: string;
       strategyId: string;
       strategyName: string;
+      dataSource: string;
+      fillSlippageBps: number;
+      challengerId: string | null;
     } | null = null;
 
     if (params.side === 'BUY') {
@@ -898,9 +907,9 @@ export function executePaperOrderTx(params: {
             id, account_id, symbol, asset_class, sector, qty, avg_entry_price, current_price,
             stop_loss, take_profit, strategy_id, strategy_name,
             trading_style, high_water_price, trailing_stop_pct, max_hold_minutes,
-            opened_at, updated_at
+            challenger_id, opened_at, updated_at
           )
-          VALUES (?, 'paper_primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, 'paper_primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           randomUUID(),
           params.symbol,
@@ -917,6 +926,7 @@ export function executePaperOrderTx(params: {
           Math.max(fillPrice, params.marketPrice),
           trailPct,
           maxHold,
+          params.challengerId ?? null,
           now,
           now
         );
@@ -955,14 +965,21 @@ export function executePaperOrderTx(params: {
       const stratId = pos.strategy_id || params.strategyId || 'manual';
       const stratName = pos.strategy_name || params.strategyName || 'Manual Paper';
 
+      const challengerId = pos.challenger_id ?? params.challengerId ?? null;
+      const entryP = Number(pos.avg_entry_price || 0);
+      const mfePct =
+        entryP > 0
+          ? Number((((Math.max(Number(pos.high_water_price || entryP), fillPrice) - entryP) / entryP) * 100).toFixed(3))
+          : 0;
+      const maePct = Number(Math.min(0, pnlPct).toFixed(3));
       db.prepare(`
         INSERT INTO trades (
           id, account_id, symbol, strategy_id, strategy_name, side, entry_date, entry_price,
           exit_date, exit_price, qty, fees, pnl, pnl_pct, duration_hours, entry_signal, exit_reason,
           stop_loss, take_profit, risk_reward, bot_reasoning, market_conditions, notes, is_simulated,
-          trading_style, allocated_usd, hold_minutes, exit_category
+          trading_style, allocated_usd, hold_minutes, exit_category, data_source, signal_price, fill_slippage_bps, challenger_id, mae_pct, mfe_pct
         )
-        VALUES (?, 'paper_primary', ?, ?, ?, 'LONG', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?)
+        VALUES (?, 'paper_primary', ?, ?, ?, 'LONG', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         tradeId,
         params.symbol,
@@ -987,7 +1004,13 @@ export function executePaperOrderTx(params: {
         styleTag,
         Number(costBasis.toFixed(2)),
         holdMinutes,
-        exitCat
+        exitCat,
+        dataSource,
+        refSignalPrice,
+        fillSlippageBps,
+        challengerId,
+        maePct,
+        mfePct
       );
 
       closedTrade = {
@@ -1007,6 +1030,9 @@ export function executePaperOrderTx(params: {
         exitReason,
         strategyId: stratId,
         strategyName: stratName,
+        dataSource,
+        fillSlippageBps,
+        challengerId,
       };
     }
 

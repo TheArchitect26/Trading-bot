@@ -7,6 +7,7 @@ import { pythonEngine } from './pythonBridge';
 import { checkUpcomingCatalysts } from './researchService';
 import { aiBrain, getGeminiApiKey, isGeminiConfigured } from './aiBrain';
 import { getBotStyleConfig, getDailyBudgetPerformance } from './tradingStyles';
+import { getMetaStatus } from './metaLabeling';
 
 export type AIResearchRole = 'MARKET ANALYST' | 'STRATEGY RESEARCHER' | 'RISK OFFICER' | 'PERFORMANCE REVIEWER';
 
@@ -213,6 +214,8 @@ export async function executeReadOnlyResearchTool(name: string, args: Record<str
       },
       activeLearnedLessons: activeLessons,
       recentBrainDecisions: recentDecisions,
+      metaModel: getMetaStatus(),
+      aiProbeStatus: aiBrain.getProbeStatus(),
     };
   }
   return { error: `Unknown read-only research tool: ${name}` };
@@ -251,8 +254,7 @@ export async function askAiAnalyst(prompt: string, conversationId = 'default', r
     throw new Error('GEMINI_API_KEY is not configured in environment secrets. Use the Structured Research generator below for deterministic tool-backed reports, or set GEMINI_API_KEY in Secrets.');
   }
 
-  const aiSettings = getSetting('ai', { model: 'gemini-4-hydrogen' });
-  const model = 'gemini-4-hydrogen';
+  const model = aiBrain.getActiveModel();
 
   const historyRows = db
     .prepare(`SELECT role, content FROM ai_messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 8`)
@@ -318,7 +320,7 @@ export async function askAiAnalyst(prompt: string, conversationId = 'default', r
     researchRole: role,
     content: replyText,
     toolsUsed: [...new Set(toolsUsed)],
-    model: aiSettings.model || model,
+    model,
     createdAt: new Date().toISOString(),
   };
 }
@@ -352,8 +354,9 @@ export async function generateStructuredResearchReport(
 
   if (ai) {
     try {
+      const activeModel = aiBrain.getActiveModel();
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: activeModel,
         contents: `Role: ${role} (${ROLE_INSTRUCTIONS[role]})\nResearch Prompt: ${prompt}\n\nVerified Read-Only System Telemetry JSON:\n${JSON.stringify({
           portfolio: { totalEquity: port.totalEquity, cashBalance: port.cashBalance, drawdownPct: port.drawdownPct, openPositions: (port.positions || []).length, dataMode: port.dataMode },
           regimes: (regVal.regimes || []).slice(0, 4),
@@ -385,7 +388,7 @@ export async function generateStructuredResearchReport(
       const parsed = JSON.parse((response.text || '{}').trim());
       if (parsed.observedData && parsed.interpretation && parsed.actionStatus) {
         sections = parsed;
-        modelUsed = 'gemini-4-hydrogen';
+        modelUsed = activeModel;
       } else {
         throw new Error('Incomplete schema output');
       }
@@ -454,7 +457,7 @@ export async function summarizeNewsWithAI(articleIds?: unknown) {
   }));
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: aiBrain.getActiveModel(),
     contents: `Analyze these financial news items. For each item, provide a concise factual summary (1-2 sentences), classify sentiment strictly as Bullish, Bearish, or Neutral, and list relevant tickers. Clearly keep factual summary distinct from sentiment interpretation. Input JSON:\n${JSON.stringify(promptPayload)}`,
     config: {
       responseMimeType: 'application/json',

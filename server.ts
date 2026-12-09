@@ -21,6 +21,13 @@ import { pythonEngine } from './server/pythonBridge';
 import { marketData } from './server/providers/marketData';
 import { brokerService } from './server/providers/brokers';
 import { botEngine } from './server/botEngine';
+import { autoTrainer } from './server/autoTrainer';
+import { getMetaStatus, retrainMetaModelIfReady } from './server/metaLabeling';
+import {
+  generateWeeklyPerformanceReview,
+  getChallengersAndEvents,
+  getLearningOverview,
+} from './server/learningAnalytics';
 import {
   getBotStyleConfig,
   getDailyBudgetPerformance,
@@ -37,7 +44,14 @@ import {
   generateStructuredResearchReport,
   summarizeNewsWithAI,
 } from './server/aiAnalyst';
-import { aiBrain, AI_BRAIN_MODEL, AI_BRAIN_LABEL, isGeminiConfigured, resolveGeminiApiKey } from './server/aiBrain';
+import {
+  aiBrain,
+  AI_BRAIN_LABEL,
+  getAiModelFallbackList,
+  getConfiguredAiModel,
+  isGeminiConfigured,
+  resolveGeminiApiKey,
+} from './server/aiBrain';
 import { getMigrationHistory } from './server/migrations';
 import {
   createVerifiedBackup,
@@ -151,7 +165,7 @@ async function bootstrap() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
-  // Lightweight liveness/readiness probe for Docker, Railway, Fly.io, Render, and uptime monitors
+  // Lightweight liveness probe for Docker, Railway, Fly.io, Render, and uptime monitors
   app.get('/healthz', (_req, res) => {
     try {
       db.prepare('SELECT 1').get();
@@ -166,6 +180,64 @@ async function bootstrap() {
     } catch {
       res.status(503).json({ ok: false, status: 'degraded', timestamp: new Date().toISOString() });
     }
+  });
+
+  // Public unauthenticated readiness probe checking DB integrity, Python worker, live data & trainer readiness
+  app.get('/readyz', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let dbIntegrity = 'error';
+    let pythonOk = false;
+    let pythonVersion: string | null = null;
+    try {
+      const check = db.pragma('integrity_check') as Array<{ integrity_check: string }>;
+      dbIntegrity = check?.[0]?.integrity_check || 'error';
+    } catch {
+      dbIntegrity = 'error';
+    }
+    try {
+      const py = await pythonEngine.call<any>('health', {}, 4000);
+      pythonOk = py?.status === 'ok';
+      pythonVersion = py?.version || null;
+    } catch {
+      pythonOk = false;
+    }
+
+    const mdStatus = marketData.getStatus();
+    const isLive = marketData.isLiveEnabled();
+    const trainer = autoTrainer.getStatus();
+    const meta = getMetaStatus();
+    const probe = aiBrain.getProbeStatus();
+    const control = getSystemControlState();
+    const requireLiveData = String(process.env.READYZ_REQUIRE_LIVE_DATA || '').toLowerCase() === 'true';
+
+    const coreReady = dbIntegrity === 'ok' && pythonOk;
+    const liveDataReady = isLive && !trainer.paused;
+    const overallReady = coreReady && (!requireLiveData || liveDataReady);
+
+    res.status(overallReady ? 200 : 503).json({
+      ok: overallReady,
+      status: overallReady ? (liveDataReady ? 'ready' : 'ready_no_live_data') : 'not_ready',
+      uptimeSec: Math.round(process.uptime()),
+      checks: {
+        databaseIntegrity: dbIntegrity,
+        pythonWorker: { ok: pythonOk, alive: pythonEngine.isAlive(), version: pythonVersion },
+        liveMarketData: {
+          liveEnabled: isLive,
+          mode: mdStatus.mode,
+          provider: mdStatus.provider,
+          integrityState: mdStatus.integrityState,
+          dataReady: !trainer.paused,
+          symbolsReady: trainer.readiness.symbolsReady,
+          symbolsTotal: trainer.readiness.symbolsTotal,
+          persistedBarsTotal: mdStatus.persistedBarsTotal,
+        },
+        trainer: { status: trainer.status, paused: trainer.paused },
+        metaModel: { mode: meta.mode, liveLabelledSignals: meta.liveLabelledSignals },
+        aiModelProbe: { ok: probe.ok, activeModel: probe.activeModel, fallbackUsed: probe.fallbackUsed },
+        systemControl: { responseLevel: control.responseLevel, newEntriesBlocked: control.newEntriesBlocked },
+      },
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Security headers (kept iframe-compatible without X-Frame-Options)
@@ -367,15 +439,11 @@ async function bootstrap() {
       results.snaptrade = { ok: false, status: 'not_configured', message: 'Not configured' };
     }
 
-    if (isGeminiConfigured()) {
-      tasks.push(
-        aiBrain.testConnection().then((r) => {
-          results.gemini = r;
-        })
-      );
-    } else {
-      results.gemini = { ok: false, status: 'not_configured', model: AI_BRAIN_MODEL, message: 'GEMINI_API_KEY not configured' };
-    }
+    tasks.push(
+      aiBrain.testConnection().then((r) => {
+        results.gemini = r;
+      })
+    );
 
     await Promise.allSettled(tasks);
 
@@ -409,6 +477,8 @@ async function bootstrap() {
 
   // Auto-resume active automated paper bot across server restarts
   botEngine.resumeOnBoot();
+  // Start real-data-gated AutoTrainer scheduler (pauses loudly if < 250 real bars)
+  autoTrainer.startScheduler();
 
   // Non-blocking boot auto-connect for any configured API Secrets
   void connectAllConfiguredProviders('boot').catch((err) => {
@@ -862,7 +932,13 @@ async function bootstrap() {
       if (!strat) return res.status(404).json({ error: 'Strategy not found' });
 
       const valSymbols = ['NVDA', 'AAPL', 'MSFT', 'SPY'];
-      const externalBars = marketData.isLiveEnabled() ? await marketData.fetchBatchBars(valSymbols, 320) : undefined;
+      const storedBars = marketData.getStoredRealBarsBatch(valSymbols, strat.timeframe || '1D', 360);
+      const allStoredReady = valSymbols.every((s) => (storedBars[s]?.length || 0) >= 250);
+      const externalBars = allStoredReady
+        ? storedBars
+        : marketData.isLiveEnabled()
+        ? await marketData.fetchBatchBars(valSymbols, 320)
+        : undefined;
 
       const result = await pythonEngine.call('validate_strategy', {
         strategyId: strat.id,
@@ -947,8 +1023,13 @@ async function bootstrap() {
         return res.status(400).json({ error: 'At least one valid symbol required for backtesting' });
       }
       const periodDays = Math.min(365, Math.max(60, Number(body.periodDays || 252)));
-      const externalBars = marketData.isLiveEnabled()
-        ? await marketData.fetchBatchBars([...cleanSyms, 'SPY'], Math.min(365, periodDays + 60))
+      const btSymbols = [...cleanSyms, 'SPY'];
+      const storedBtBars = marketData.getStoredRealBarsBatch(btSymbols, '1D', Math.min(400, periodDays + 80));
+      const allBtStored = btSymbols.every((s) => (storedBtBars[s]?.length || 0) >= Math.min(250, periodDays));
+      const externalBars = allBtStored
+        ? storedBtBars
+        : marketData.isLiveEnabled()
+        ? await marketData.fetchBatchBars(btSymbols, Math.min(365, periodDays + 60))
         : undefined;
 
       const result = await pythonEngine.call('backtest', {
@@ -1475,13 +1556,22 @@ async function bootstrap() {
   });
 
   app.put('/api/brain/config', (req, res) => {
-    const { enabled, signalGateEnabled, learningEnabled, trainingGuidanceEnabled, vetoConfidenceThreshold } = req.body || {};
+    const {
+      enabled,
+      signalGateEnabled,
+      learningEnabled,
+      trainingGuidanceEnabled,
+      vetoConfidenceThreshold,
+      aiUnavailableAction,
+    } = req.body || {};
     const updated = aiBrain.updateConfig({
       enabled: typeof enabled === 'boolean' ? enabled : undefined,
       signalGateEnabled: typeof signalGateEnabled === 'boolean' ? signalGateEnabled : undefined,
       learningEnabled: typeof learningEnabled === 'boolean' ? learningEnabled : undefined,
       trainingGuidanceEnabled: typeof trainingGuidanceEnabled === 'boolean' ? trainingGuidanceEnabled : undefined,
       vetoConfidenceThreshold: vetoConfidenceThreshold !== undefined ? Number(vetoConfidenceThreshold) : undefined,
+      aiUnavailableAction:
+        aiUnavailableAction === 'REDUCE_50' || aiUnavailableAction === 'SKIP' ? aiUnavailableAction : undefined,
     });
     res.json({ ok: true, config: updated, status: aiBrain.getStatus() });
   });
@@ -1520,9 +1610,13 @@ async function bootstrap() {
     if (typeof req.body?.active !== 'boolean') {
       return res.status(400).json({ error: 'active (boolean) is required.' });
     }
-    const updated = aiBrain.toggleLearningLesson(id, req.body.active);
-    if (!updated) return res.status(404).json({ error: 'Lesson not found.' });
-    res.json({ ok: true, lesson: updated });
+    try {
+      const updated = aiBrain.toggleLearningLesson(id, req.body.active);
+      if (!updated) return res.status(404).json({ error: 'Lesson not found.' });
+      res.json({ ok: true, lesson: updated });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Cannot toggle lesson.' });
+    }
   });
 
   app.delete('/api/brain/learning', (req, res) => {
@@ -1841,6 +1935,9 @@ async function bootstrap() {
     const auditLogs = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 40`).all();
     const aiConfigured = isGeminiConfigured();
 
+    const brainStatus = aiBrain.getStatus();
+    const configuredModel = getConfiguredAiModel();
+
     res.json({
       backend: { status: 'healthy', uptimeSec: Math.round(process.uptime()), port: PORT },
       database: { status: 'healthy', engine: 'SQLite WAL', path: 'data/quantpilot.db' },
@@ -1848,12 +1945,15 @@ async function bootstrap() {
       marketData: mdStatus,
       brokers,
       aiProvider: {
-        status: aiConfigured ? 'configured' : 'not_configured',
+        status: aiConfigured ? (brainStatus.probeStatus?.ok === false ? 'probe_failed' : 'configured') : 'not_configured',
         sourceVar: resolveGeminiApiKey().sourceVar,
-        model: AI_BRAIN_MODEL,
+        model: aiBrain.getActiveModel(),
+        configuredModel,
+        fallbackModels: getAiModelFallbackList(configuredModel),
         modelLabel: AI_BRAIN_LABEL,
-        brainMode: aiBrain.getStatus().mode,
-        connected: aiBrain.getStatus().connected,
+        brainMode: brainStatus.mode,
+        connected: brainStatus.connected,
+        probeStatus: brainStatus.probeStatus,
       },
       bot: {
         status: bot.status,
@@ -1864,10 +1964,77 @@ async function bootstrap() {
       },
       websocket: { connectedClients: wss.clients.size },
       systemControl: getSystemControlState(),
+      trainer: autoTrainer.getStatus(),
       migrations: getMigrationHistory(db),
       logs,
       auditLogs,
     });
+  });
+
+  app.get('/api/trainer/status', (_req, res) => {
+    res.json(autoTrainer.getStatus());
+  });
+
+  app.post('/api/trainer/run', async (req, res) => {
+    if (!checkRateLimit('trainer_run', 10, 60_000, req)) {
+      return res.status(429).json({ error: 'Rate limit exceeded for training runs.' });
+    }
+    try {
+      const result = await autoTrainer.runEpochIfReady({
+        strategyId: req.body?.strategyId,
+        symbols: Array.isArray(req.body?.symbols) ? req.body.symbols : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/meta/status', (_req, res) => {
+    res.json(getMetaStatus());
+  });
+
+  app.post('/api/meta/retrain', async (req, res) => {
+    if (!checkRateLimit('meta_retrain', 10, 60_000, req)) {
+      return res.status(429).json({ error: 'Rate limit exceeded for meta-model retraining.' });
+    }
+    try {
+      const result = await retrainMetaModelIfReady({
+        force: Boolean(req.body?.force),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/learning/overview', (_req, res) => {
+    try {
+      res.json(getLearningOverview());
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/learning/challengers', (_req, res) => {
+    try {
+      res.json(getChallengersAndEvents());
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/learning/weekly-review', (req, res) => {
+    if (!checkRateLimit('learning_weekly_review', 12, 60_000, req)) {
+      return res.status(429).json({ error: 'Rate limit exceeded for weekly review generation.' });
+    }
+    try {
+      const windowDays = Math.min(90, Math.max(1, Number(req.body?.windowDays ?? 7)));
+      const review = generateWeeklyPerformanceReview({ windowDays, source: 'manual' });
+      res.json({ ok: true, review });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   // ---------------- PHASE 1: DATA QUALITY & SYSTEM RELIABILITY ----------------
@@ -2106,8 +2273,13 @@ async function bootstrap() {
       const feeBps = Number(req.body?.feeBps ?? 5);
       const slippageBps = Number(req.body?.slippageBps ?? 5);
 
-      const externalBars = marketData.isLiveEnabled()
-        ? await marketData.fetchBatchBars([...symbols, 'SPY'], Math.min(365, periodDays + 60))
+      const valSymsAll = [...symbols, 'SPY'];
+      const storedValBars = marketData.getStoredRealBarsBatch(valSymsAll, strategyPayload?.timeframe || String(req.body?.timeframe || '1D'), 380);
+      const allValStored = valSymsAll.every((s) => (storedValBars[s]?.length || 0) >= 250);
+      const externalBars = allValStored
+        ? storedValBars
+        : marketData.isLiveEnabled()
+        ? await marketData.fetchBatchBars(valSymsAll, Math.min(365, periodDays + 60))
         : undefined;
 
       const result = await pythonEngine.call('validate_strategy', {
@@ -2630,6 +2802,7 @@ async function bootstrap() {
     console.log(`[Shutdown] Received ${sig}, stopping QuantPilot cleanly...`);
     try {
       botEngine.clearTimersOnly();
+      autoTrainer.stopScheduler();
     } catch {
       // ignore
     }

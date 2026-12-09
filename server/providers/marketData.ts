@@ -11,6 +11,8 @@ export interface Bar {
   low: number;
   close: number;
   volume: number;
+  source?: string;
+  isSimulated?: boolean;
 }
 
 export interface MarketDataStatus {
@@ -20,25 +22,94 @@ export interface MarketDataStatus {
   lastUpdate: string | null;
   rateLimitRemaining: number;
   rateLimitMax: number;
+  rateLimitTight: boolean;
+  backoffUntil: string | null;
+  backoffStreak: number;
   cacheHits: number;
   errorCount: number;
   lastError: string | null;
   integrityState: 'HEALTHY' | 'WARNING' | 'DEGRADED' | 'INVALID' | 'STALE';
+  persistedBarsTotal: number;
+  persistedSymbolsCount: number;
 }
 
-const CORE_LIVE_SCAN_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'AAPL', 'MSFT', 'AMZN', 'META', 'TSLA', 'BTC-USD', 'ETH-USD'];
-const DAILY_BAR_CACHE_TTL_MS = 10 * 60_000; // 10 min cache for daily historical bars
-const STALE_BAR_FALLBACK_TTL_MS = 60 * 60_000; // 60 min fallback during 429 cooldowns
+export interface SymbolReadiness {
+  symbol: string;
+  timeframe: string;
+  barsCount: number;
+  minBarsRequired: number;
+  ready: boolean;
+  earliestTimestamp: string | null;
+  latestTimestamp: string | null;
+  lastFetchedAt: string | null;
+  priority: 1 | 2 | 3;
+}
+
+export interface RealDataReadiness {
+  ready: boolean;
+  paused: boolean;
+  reason: string;
+  isLiveEnabled: boolean;
+  minBarsRequired: number;
+  timeframe: string;
+  symbolsReady: number;
+  symbolsTotal: number;
+  perSymbol: SymbolReadiness[];
+}
+
+export const CORE_LIVE_SCAN_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'AAPL', 'MSFT', 'AMZN', 'META', 'TSLA', 'BTC-USD', 'ETH-USD'];
+export const TIGHT_RATE_LIMIT_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'AAPL', 'BTC-USD'];
+export const DEFAULT_MIN_REAL_BARS = Math.max(60, Number(process.env.MIN_REAL_BARS_FOR_TRAINING || 250));
+
+const TIMEFRAME_MIN_REFRESH_MS: Record<string, number> = {
+  '1m': 30_000,
+  '5m': 2 * 60_000,
+  '15m': 5 * 60_000,
+  '1H': 15 * 60_000,
+  '1D': 10 * 60_000,
+};
+
+const STALE_BAR_FALLBACK_TTL_MS = 60 * 60_000; // 60 min memory fallback during 429 cooldowns
 
 function cleanSecret(val?: string | null): string {
   if (!val) return '';
   return val.trim().replace(/^["']|["']$/g, '').trim();
 }
 
+export function getMinRefreshMsForTimeframe(timeframe: string): number {
+  return TIMEFRAME_MIN_REFRESH_MS[timeframe] ?? TIMEFRAME_MIN_REFRESH_MS['1D'];
+}
+
+export function computeBackoffWithJitterMs(streak: number, retryAfterSec?: number | null): number {
+  const safeStreak = Math.max(1, Math.min(6, Math.round(streak)));
+  const expMs = 15_000 * Math.pow(2, safeStreak - 1);
+  const retryMs = retryAfterSec && Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : 0;
+  const baseMs = Math.max(expMs, retryMs);
+  const jitterFactor = 0.8 + Math.random() * 0.4; // +/- 20% jitter
+  return Math.min(300_000, Math.max(10_000, Math.round(baseMs * jitterFactor)));
+}
+
+function mapTimeframeToMassive(timeframe: string): { multiplier: number; timespan: string; daysFactor: number } {
+  switch (timeframe) {
+    case '1m':
+      return { multiplier: 1, timespan: 'minute', daysFactor: 1 };
+    case '5m':
+      return { multiplier: 5, timespan: 'minute', daysFactor: 1 };
+    case '15m':
+      return { multiplier: 15, timespan: 'minute', daysFactor: 1 };
+    case '1H':
+      return { multiplier: 1, timespan: 'hour', daysFactor: 1 };
+    case '1D':
+    default:
+      return { multiplier: 1, timespan: 'day', daysFactor: 1 };
+  }
+}
+
 class MarketDataService {
   private cache = new Map<string, { data: Bar[]; expiresAt: number; staleUntil: number; source: string; fetchedAt: string }>();
   private newsCache = new Map<string, { data: any[]; expiresAt: number }>();
   private inflight = new Map<string, Promise<Bar[] | null>>();
+  private lastRefreshByKey = new Map<string, number>();
   private cacheHits = 0;
   private errorCount = 0;
   private lastError: string | null = null;
@@ -46,6 +117,7 @@ class MarketDataService {
   private rateLimitRemaining = 120;
   private rateLimitMax = 120;
   private backoffUntil = 0;
+  private backoffStreak = 0;
   private lastRateLimitEventAt = 0;
   private tickCounter = 0;
   private lastIntegrityState: 'HEALTHY' | 'WARNING' | 'DEGRADED' | 'INVALID' | 'STALE' = 'HEALTHY';
@@ -78,8 +150,38 @@ class MarketDataService {
     return this.getMassiveConfig().enabled;
   }
 
+  public isRateLimitTight(): boolean {
+    return this.rateLimitRemaining <= 5 || this.backoffStreak > 0 || this.backoffUntil > Date.now();
+  }
+
+  public getActiveScanUniverse(): string[] {
+    const base = this.isRateLimitTight() ? [...TIGHT_RATE_LIMIT_SYMBOLS] : [...CORE_LIVE_SCAN_SYMBOLS];
+    try {
+      const openRows = db.prepare(`SELECT DISTINCT symbol FROM positions WHERE account_id = 'paper_primary'`).all() as Array<{ symbol: string }>;
+      for (const r of openRows) {
+        const s = normalizeSymbol(r.symbol);
+        if (s && !base.includes(s)) base.unshift(s);
+      }
+    } catch {
+      // Isolated schema fallback
+    }
+    return base;
+  }
+
   public getStatus(): MarketDataStatus {
     const cfg = this.getMassiveConfig();
+    let persistedBarsTotal = 0;
+    let persistedSymbolsCount = 0;
+    try {
+      const row = db
+        .prepare(`SELECT COUNT(*) as total, COUNT(DISTINCT symbol) as syms FROM market_bars WHERE is_simulated = 0 AND source != 'demo_sim'`)
+        .get() as { total: number; syms: number } | undefined;
+      persistedBarsTotal = Number(row?.total || 0);
+      persistedSymbolsCount = Number(row?.syms || 0);
+    } catch {
+      // Ignore if table not migrated yet
+    }
+
     return {
       provider: cfg.enabled ? 'Massive Market Data' : 'Demo Simulated Universe',
       mode: cfg.enabled ? 'live_api' : 'demo_simulated',
@@ -87,10 +189,15 @@ class MarketDataService {
       lastUpdate: this.lastUpdate || new Date().toISOString(),
       rateLimitRemaining: this.rateLimitRemaining,
       rateLimitMax: this.rateLimitMax,
+      rateLimitTight: this.isRateLimitTight(),
+      backoffUntil: this.backoffUntil > Date.now() ? new Date(this.backoffUntil).toISOString() : null,
+      backoffStreak: this.backoffStreak,
       cacheHits: this.cacheHits,
       errorCount: this.errorCount,
       lastError: this.lastError,
       integrityState: this.lastIntegrityState,
+      persistedBarsTotal,
+      persistedSymbolsCount,
     };
   }
 
@@ -99,20 +206,243 @@ class MarketDataService {
     return this.tickCounter;
   }
 
+  /**
+   * Persist validated real OHLCV bars to SQLite `market_bars`.
+   * Strictly rejects any simulated or demo_sim bars so fake bars never enter persistent history.
+   */
+  public persistRealBars(symbol: string, timeframe: string, bars: Bar[], source = 'massive'): number {
+    const cleanSym = normalizeSymbol(symbol);
+    if (!cleanSym || !Array.isArray(bars) || bars.length === 0) return 0;
+    if (!source || source === 'demo_sim') {
+      throw new Error('Refusing to persist simulated bars (source=demo_sim) into market_bars.');
+    }
+
+    const now = new Date().toISOString();
+    const stmt = db.prepare(`
+      INSERT INTO market_bars (id, symbol, timeframe, timestamp, open, high, low, close, volume, source, is_simulated, fetched_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      ON CONFLICT(symbol, timeframe, timestamp) DO UPDATE SET
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        close = excluded.close,
+        volume = excluded.volume,
+        source = excluded.source,
+        is_simulated = 0,
+        fetched_at = excluded.fetched_at
+    `);
+
+    let saved = 0;
+    const tx = db.transaction(() => {
+      for (const b of bars) {
+        if (b.isSimulated || b.source === 'demo_sim') {
+          throw new Error(`Refusing to persist simulated bar (${cleanSym} ${b.timestamp}) into market_bars.`);
+        }
+        if (!b.timestamp || !Number.isFinite(Number(b.close)) || Number(b.close) <= 0) continue;
+        stmt.run(
+          randomUUID(),
+          cleanSym,
+          timeframe,
+          String(b.timestamp),
+          Number(b.open),
+          Number(b.high),
+          Number(b.low),
+          Number(b.close),
+          Math.max(0, Number(b.volume || 0)),
+          source,
+          now
+        );
+        saved++;
+      }
+    });
+    tx();
+    return saved;
+  }
+
+  /**
+   * Read persisted real bars in strict chronological ascending order.
+   */
+  public getPersistedBars(symbol: string, timeframe = '1D', limit = 400): Bar[] {
+    const cleanSym = normalizeSymbol(symbol);
+    if (!cleanSym) return [];
+    const safeLimit = Math.max(1, Math.min(2000, Math.round(limit)));
+    try {
+      const rows = db
+        .prepare(
+          `SELECT timestamp, open, high, low, close, volume, source
+           FROM market_bars
+           WHERE symbol = ? AND timeframe = ? AND is_simulated = 0 AND source != 'demo_sim'
+           ORDER BY timestamp DESC
+           LIMIT ?`
+        )
+        .all(cleanSym, timeframe, safeLimit) as Array<{
+        timestamp: string;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        volume: number;
+        source: string;
+      }>;
+      return rows.reverse().map((r) => ({
+        timestamp: r.timestamp,
+        open: Number(r.open),
+        high: Number(r.high),
+        low: Number(r.low),
+        close: Number(r.close),
+        volume: Number(r.volume),
+        source: r.source,
+        isSimulated: false,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  public getStoredRealBarsBatch(symbols: string[], timeframe = '1D', limit = 400): Record<string, Bar[]> {
+    const out: Record<string, Bar[]> = {};
+    for (const raw of symbols) {
+      const cleanSym = normalizeSymbol(raw);
+      if (!cleanSym) continue;
+      const bars = this.getPersistedBars(cleanSym, timeframe, limit);
+      if (bars.length > 0) {
+        out[cleanSym] = bars;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Prioritises symbol queue: 1) Open positions, 2) Watchlist symbols, 3) Scanner universe.
+   */
+  public prioritizeSymbols(symbols: string[]): Array<{ symbol: string; priority: 1 | 2 | 3 }> {
+    const posSet = new Set<string>();
+    const wlSet = new Set<string>();
+    try {
+      const posRows = db.prepare(`SELECT DISTINCT symbol FROM positions WHERE account_id = 'paper_primary'`).all() as Array<{ symbol: string }>;
+      for (const r of posRows) {
+        const s = normalizeSymbol(r.symbol);
+        if (s) posSet.add(s);
+      }
+      const wlRows = db.prepare(`SELECT DISTINCT symbol FROM watchlist_items`).all() as Array<{ symbol: string }>;
+      for (const r of wlRows) {
+        const s = normalizeSymbol(r.symbol);
+        if (s) wlSet.add(s);
+      }
+    } catch {
+      // Isolated DB fallback
+    }
+
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of symbols) {
+      const s = normalizeSymbol(raw);
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        unique.push(s);
+      }
+    }
+
+    return unique
+      .map((symbol, idx) => ({
+        symbol,
+        idx,
+        priority: (posSet.has(symbol) ? 1 : wlSet.has(symbol) ? 2 : 3) as 1 | 2 | 3,
+      }))
+      .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.idx - b.idx))
+      .map(({ symbol, priority }) => ({ symbol, priority }));
+  }
+
+  /**
+   * Data-quality gate for training & model updates: checks whether stored REAL bars meet minBarsRequired per symbol.
+   */
+  public getRealDataReadiness(
+    symbols: string[] = ['SPY', 'NVDA', 'AAPL', 'MSFT'],
+    timeframe = '1D',
+    minBarsRequired = DEFAULT_MIN_REAL_BARS
+  ): RealDataReadiness {
+    const liveEnabled = this.isLiveEnabled();
+    const minReq = Math.max(1, Math.round(minBarsRequired));
+    const prioritized = this.prioritizeSymbols(symbols.length > 0 ? symbols : ['SPY', 'NVDA', 'AAPL']);
+
+    const perSymbol: SymbolReadiness[] = prioritized.map(({ symbol, priority }) => {
+      let count = 0;
+      let earliest: string | null = null;
+      let latest: string | null = null;
+      let fetchedAt: string | null = null;
+      try {
+        const row = db
+          .prepare(
+            `SELECT COUNT(*) as c, MIN(timestamp) as minTs, MAX(timestamp) as maxTs, MAX(fetched_at) as lastFetch
+             FROM market_bars
+             WHERE symbol = ? AND timeframe = ? AND is_simulated = 0 AND source != 'demo_sim'`
+          )
+          .get(symbol, timeframe) as any;
+        count = Number(row?.c || 0);
+        earliest = row?.minTs || null;
+        latest = row?.maxTs || null;
+        fetchedAt = row?.lastFetch || null;
+      } catch {
+        count = 0;
+      }
+      return {
+        symbol,
+        timeframe,
+        barsCount: count,
+        minBarsRequired: minReq,
+        ready: liveEnabled && count >= minReq,
+        earliestTimestamp: earliest,
+        latestTimestamp: latest,
+        lastFetchedAt: fetchedAt,
+        priority,
+      };
+    });
+
+    const symbolsReady = perSymbol.filter((s) => s.ready).length;
+    const symbolsTotal = perSymbol.length;
+    const allReady = liveEnabled && symbolsTotal > 0 && symbolsReady === symbolsTotal;
+
+    let reason = 'Live market bars verified for training.';
+    if (!liveEnabled) {
+      reason = 'Training paused: no live data (Massive API not configured; demo_sim bars are blocked from training).';
+    } else if (!allReady) {
+      const lacking = perSymbol
+        .filter((s) => !s.ready)
+        .map((s) => `${s.symbol}: ${s.barsCount}/${minReq}`)
+        .join(', ');
+      reason = `Training paused: no live data (${lacking} real ${timeframe} bars stored).`;
+    }
+
+    return {
+      ready: allReady,
+      paused: !allReady,
+      reason,
+      isLiveEnabled: liveEnabled,
+      minBarsRequired: minReq,
+      timeframe,
+      symbolsReady,
+      symbolsTotal,
+      perSymbol,
+    };
+  }
+
   public async recordAndCheckIntegrity(
     symbol: string,
     provider: string,
     bars: Bar[],
     isSimulated: boolean,
-    options?: { referenceNow?: string; maxStaleHours?: number }
+    options?: { referenceNow?: string; maxStaleHours?: number; timeframe?: string }
   ) {
+    const tf = options?.timeframe || '1D';
+    // Equities do not print weekend/3-day-holiday bars; allow 108h on 1D equities, 48h on 24/7 crypto
+    const defaultMaxStale = tf === '1D' ? (symbol.includes('-USD') ? 48.0 : 108.0) : 24.0;
     const validation = await pythonEngine.call('validate_bars', {
       symbol,
       bars,
-      timeframe: '1D',
+      timeframe: tf,
       isSimulated,
       referenceNow: options?.referenceNow,
-      maxStaleHours: options?.maxStaleHours ?? 96.0,
+      maxStaleHours: options?.maxStaleHours ?? defaultMaxStale,
     });
 
     this.lastIntegrityState = validation.state;
@@ -161,33 +491,54 @@ class MarketDataService {
     return validation;
   }
 
-  public async fetchMassiveAggs(symbol: string, days = 180): Promise<Bar[] | null> {
+  public async fetchMassiveAggs(symbol: string, days = 260, timeframe = '1D'): Promise<Bar[] | null> {
     const cleanInput = normalizeSymbol(symbol);
     if (!cleanInput) return null;
 
     const cfg = this.getMassiveConfig();
     if (!cfg.enabled) return null;
 
-    const normDays = Math.min(365, Math.max(60, days));
-    // Share a single daily cache key per symbol using >= 280 bars so 140/180/260 requests all hit cache
-    const cacheKey = `massive:aggs:${cleanInput}`;
+    const minRefreshMs = getMinRefreshMsForTimeframe(timeframe);
+    const normDays = Math.min(400, Math.max(60, days));
+    const cacheKey = `massive:aggs:${cleanInput}:${timeframe}`;
     const now = Date.now();
+
+    // 1. Check in-memory cache first
     const cached = this.cache.get(cacheKey);
     if (cached && cached.expiresAt > now && cached.data.length >= Math.min(normDays, 180)) {
       this.cacheHits++;
       return cached.data;
     }
 
-    // Respect 429 rate-limit cooldown without hammering Massive or spamming risk events
+    // 2. Check persisted SQLite bars + per-symbol minimum refresh interval
+    const persisted = this.getPersistedBars(cleanInput, timeframe, 500);
+    const lastRefreshAt = this.lastRefreshByKey.get(cacheKey) || 0;
+    if (persisted.length >= Math.min(normDays, 180) && now - lastRefreshAt < minRefreshMs) {
+      this.cacheHits++;
+      this.cache.set(cacheKey, {
+        data: persisted,
+        expiresAt: lastRefreshAt + minRefreshMs,
+        staleUntil: now + STALE_BAR_FALLBACK_TTL_MS,
+        source: 'massive_db',
+        fetchedAt: new Date(lastRefreshAt || now).toISOString(),
+      });
+      return persisted;
+    }
+
+    // 3. Respect exponential backoff cooldown cleanly using cached or persisted bars
     if (this.backoffUntil > now) {
       if (cached && cached.staleUntil > now) {
         this.cacheHits++;
         return cached.data;
       }
+      if (persisted.length > 0) {
+        this.cacheHits++;
+        return persisted;
+      }
       return null;
     }
 
-    // Deduplicate concurrent requests for the same ticker
+    // 4. Deduplicate concurrent in-flight requests for the same ticker+timeframe
     const existingInflight = this.inflight.get(cacheKey);
     if (existingInflight) {
       return existingInflight;
@@ -195,13 +546,25 @@ class MarketDataService {
 
     const reqPromise = (async (): Promise<Bar[] | null> => {
       try {
-        const fetchLimit = Math.min(500, Math.max(normDays, 280));
+        const tfSpec = mapTimeframeToMassive(timeframe);
         const to = new Date().toISOString().slice(0, 10);
-        const calendarLookback = cleanInput.includes('-USD') ? fetchLimit + 14 : Math.round(fetchLimit * 1.6);
-        const from = new Date(Date.now() - calendarLookback * 86400000).toISOString().slice(0, 10);
+        // Incremental backfill: if we already have >= 250 real bars, only fetch recent delta window!
+        const hasFullHistory = persisted.length >= 250;
+        let from: string;
+        let fetchLimit: number;
+        if (hasFullHistory) {
+          const latestTs = persisted[persisted.length - 1].timestamp.slice(0, 10);
+          const latestMs = Date.parse(latestTs) || Date.now() - 10 * 86400000;
+          from = new Date(latestMs - 5 * 86400000).toISOString().slice(0, 10);
+          fetchLimit = timeframe === '1D' ? 30 : 250;
+        } else {
+          fetchLimit = Math.min(500, Math.max(normDays, 280));
+          const calendarLookback = cleanInput.includes('-USD') ? fetchLimit + 20 : Math.round(fetchLimit * 1.65);
+          from = new Date(Date.now() - calendarLookback * 86400000).toISOString().slice(0, 10);
+        }
+
         const ticker = cleanInput.includes('-USD') ? `X:${cleanInput.replace('-USD', 'USD')}` : cleanInput;
-        // CRITICAL: sort=desc ensures we ALWAYS get the most recent bars (avoiding truncating 24/7 crypto!)
-        const url = `${cfg.baseUrl}/v2/aggs/ticker/${encodeURIComponent(ticker)}/range/1/day/${from}/${to}?adjusted=true&sort=desc&limit=${fetchLimit}`;
+        const url = `${cfg.baseUrl}/v2/aggs/ticker/${encodeURIComponent(ticker)}/range/${tfSpec.multiplier}/${tfSpec.timespan}/${from}/${to}?adjusted=true&sort=desc&limit=${fetchLimit}`;
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${cfg.apiKey}` },
           signal: AbortSignal.timeout(8000),
@@ -210,59 +573,91 @@ class MarketDataService {
         if (rl !== null && Number.isFinite(Number(rl))) {
           this.rateLimitRemaining = Math.max(0, Number(rl));
         }
+
         if (res.status === 429) {
-          const retryAfterSec = Number(res.headers.get('retry-after') || '65');
-          const waitMs = Math.min(180_000, Math.max(30_000, (Number.isFinite(retryAfterSec) ? retryAfterSec : 65) * 1000));
+          this.backoffStreak += 1;
+          const retryAfterSec = Number(res.headers.get('retry-after') || '0');
+          const waitMs = computeBackoffWithJitterMs(this.backoffStreak, Number.isFinite(retryAfterSec) ? retryAfterSec : null);
           this.backoffUntil = Date.now() + waitMs;
           this.rateLimitRemaining = 0;
-          this.lastError = `Massive rate-limited (HTTP 429) — cooling down ${Math.round(waitMs / 1000)}s`;
-          if (Date.now() - this.lastRateLimitEventAt > 120_000) {
+          this.lastError = `Massive rate-limited (HTTP 429, streak ${this.backoffStreak}) — cooling down ${Math.round(waitMs / 1000)}s`;
+          if (Date.now() - this.lastRateLimitEventAt > 90_000) {
             this.lastRateLimitEventAt = Date.now();
-            addSystemLog('WARN', 'MassiveDataProvider', `Rate limit reached (HTTP 429); serving cached bars during ${Math.round(waitMs / 1000)}s cooldown`, cleanInput);
+            addSystemLog(
+              'WARN',
+              'MassiveDataProvider',
+              `Rate limit reached (HTTP 429); backing off ${Math.round(waitMs / 1000)}s and shrinking default universe`,
+              cleanInput
+            );
             db.prepare(`UPDATE broker_connections SET last_checked_at = ?, last_error = ? WHERE provider = 'massive'`)
               .run(new Date().toISOString(), this.lastError);
           }
-          return cached && cached.staleUntil > Date.now() ? cached.data : null;
+          if (cached && cached.staleUntil > Date.now()) return cached.data;
+          return persisted.length > 0 ? persisted : null;
         }
+
         if (!res.ok) {
           throw new Error(`Massive HTTP ${res.status}`);
         }
+
         const json: any = await res.json();
         const rawResults = Array.isArray(json.results) ? json.results : [];
-        if (rawResults.length < 20) return null;
-        // Reverse descending results back to strict chronological ascending order
-        const bars: Bar[] = rawResults
+        if (rawResults.length === 0 && persisted.length >= 20) {
+          this.backoffStreak = 0;
+          this.lastRefreshByKey.set(cacheKey, Date.now());
+          return persisted;
+        }
+        if (rawResults.length < 20 && !hasFullHistory) return persisted.length >= 20 ? persisted : null;
+
+        const fetchedBars: Bar[] = rawResults
           .map((r: any) => ({
-            timestamp: new Date(r.t).toISOString().slice(0, 10),
+            timestamp: timeframe === '1D' ? new Date(r.t).toISOString().slice(0, 10) : new Date(r.t).toISOString(),
             open: Number(r.o),
             high: Number(r.h),
             low: Number(r.l),
             close: Number(r.c),
             volume: Number(r.v),
+            source: 'massive',
+            isSimulated: false,
           }))
           .sort((a: Bar, b: Bar) => a.timestamp.localeCompare(b.timestamp));
 
-        // Mandatory V2 structural & staleness integrity check before trusting live feed
-        const integrity = await this.recordAndCheckIntegrity(cleanInput, 'massive', bars, false);
+        // Merge with persisted history before validating continuity
+        const mergedMap = new Map<string, Bar>();
+        for (const b of persisted) mergedMap.set(b.timestamp, b);
+        for (const b of fetchedBars) mergedMap.set(b.timestamp, b);
+        const mergedBars = Array.from(mergedMap.values())
+          .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+          .slice(-500);
+
+        const integrity = await this.recordAndCheckIntegrity(cleanInput, 'massive', mergedBars, false, { timeframe });
         if (integrity.criticalFailure) {
           addSystemLog('ERROR', 'MassiveDataProvider', `Rejected corrupted/stale live bars for ${cleanInput}`, integrity.state);
           return null;
         }
 
+        // Persist ONLY validated real bars into SQLite `market_bars`
+        this.persistRealBars(cleanInput, timeframe, fetchedBars, 'massive');
+
         const fetchedIso = new Date().toISOString();
+        const fetchTs = Date.now();
+        this.backoffStreak = 0;
+        this.lastRefreshByKey.set(cacheKey, fetchTs);
         this.cache.set(cacheKey, {
-          data: bars,
-          expiresAt: Date.now() + DAILY_BAR_CACHE_TTL_MS,
-          staleUntil: Date.now() + STALE_BAR_FALLBACK_TTL_MS,
+          data: mergedBars,
+          expiresAt: fetchTs + minRefreshMs,
+          staleUntil: fetchTs + STALE_BAR_FALLBACK_TTL_MS,
           source: 'massive',
           fetchedAt: fetchedIso,
         });
         this.lastUpdate = fetchedIso;
         this.lastError = null;
         db.prepare(`UPDATE broker_connections SET status = 'connected', enabled = 1, last_checked_at = ?, last_error = NULL WHERE provider = 'massive'`).run(fetchedIso);
-        return bars;
+        return mergedBars;
       } catch (err: any) {
         this.errorCount++;
+        this.backoffStreak += 1;
+        this.backoffUntil = Date.now() + computeBackoffWithJitterMs(this.backoffStreak, null);
         this.lastError = err.message || 'Massive fetch failed';
         addSystemLog('WARN', 'MassiveDataProvider', `Live feed error for ${cleanInput}`, this.lastError || '');
         db.prepare(`UPDATE broker_connections SET last_checked_at = ?, last_error = ? WHERE provider = 'massive'`).run(new Date().toISOString(), this.lastError);
@@ -275,7 +670,8 @@ class MarketDataService {
           details: `Massive API failure on ${cleanInput}: ${this.lastError}`,
           responseLevel: 'CAUTION',
         });
-        return cached && cached.staleUntil > Date.now() ? cached.data : null;
+        if (cached && cached.staleUntil > Date.now()) return cached.data;
+        return persisted.length > 0 ? persisted : null;
       } finally {
         this.inflight.delete(cacheKey);
       }
@@ -285,23 +681,42 @@ class MarketDataService {
     return reqPromise;
   }
 
-  public async fetchBatchBars(symbols: string[], days = 260, concurrency = 2): Promise<Record<string, Bar[]>> {
+  public async fetchBatchBars(
+    symbols: string[],
+    days = 260,
+    concurrency = 2,
+    timeframe = '1D'
+  ): Promise<Record<string, Bar[]>> {
     if (!this.isLiveEnabled()) return {};
-    const unique = [...new Set(symbols.map((s) => normalizeSymbol(s)).filter((s): s is string => Boolean(s)))].slice(0, 12);
+    const prioritized = this.prioritizeSymbols(symbols).slice(0, this.isRateLimitTight() ? 6 : 12);
     const out: Record<string, Bar[]> = {};
     const step = Math.max(1, Math.min(2, concurrency));
+    const minRefreshMs = getMinRefreshMsForTimeframe(timeframe);
 
-    // Serve fresh/stale cached symbols first without touching rate limit
     const toFetch: string[] = [];
     const now = Date.now();
-    for (const sym of unique) {
-      const cached = this.cache.get(`massive:aggs:${sym}`);
+    for (const { symbol: sym } of prioritized) {
+      const cacheKey = `massive:aggs:${sym}:${timeframe}`;
+      const cached = this.cache.get(cacheKey);
       if (cached && cached.expiresAt > now) {
         this.cacheHits++;
         out[sym] = cached.data;
-      } else if (this.backoffUntil > now && cached && cached.staleUntil > now) {
+        continue;
+      }
+
+      const persisted = this.getPersistedBars(sym, timeframe, 500);
+      const lastRefreshAt = this.lastRefreshByKey.get(cacheKey) || 0;
+      if (persisted.length >= Math.min(days, 250) && now - lastRefreshAt < minRefreshMs) {
         this.cacheHits++;
-        out[sym] = cached.data;
+        out[sym] = persisted;
+      } else if (this.backoffUntil > now) {
+        if (cached && cached.staleUntil > now) {
+          this.cacheHits++;
+          out[sym] = cached.data;
+        } else if (persisted.length > 0) {
+          this.cacheHits++;
+          out[sym] = persisted;
+        }
       } else {
         toFetch.push(sym);
       }
@@ -311,14 +726,15 @@ class MarketDataService {
       return out;
     }
 
-    // Cap uncached live calls per batch so free-tier keys (5 req/min) populate progressively instead of bursting into 429
-    const batchTargets = toFetch.slice(0, 4);
+    // Prioritize open positions & watchlists first; smaller batch when rate-limit is tight
+    const maxCalls = this.isRateLimitTight() ? 2 : 4;
+    const batchTargets = toFetch.slice(0, maxCalls);
     for (let i = 0; i < batchTargets.length; i += step) {
       if (this.backoffUntil > Date.now() || this.rateLimitRemaining <= 0) break;
       const chunk = batchTargets.slice(i, i + step);
       const settled = await Promise.all(
         chunk.map(async (sym) => {
-          const bars = await this.fetchMassiveAggs(sym, days);
+          const bars = await this.fetchMassiveAggs(sym, days, timeframe);
           return [sym, bars] as const;
         })
       );
@@ -353,8 +769,9 @@ class MarketDataService {
         signal: AbortSignal.timeout(6000),
       });
       if (res.status === 429) {
-        const retryAfterSec = Number(res.headers.get('retry-after') || '65');
-        const waitMs = Math.max(30_000, Math.min(180_000, (Number.isFinite(retryAfterSec) ? retryAfterSec : 65) * 1000));
+        this.backoffStreak += 1;
+        const retryAfterSec = Number(res.headers.get('retry-after') || '0');
+        const waitMs = computeBackoffWithJitterMs(this.backoffStreak, Number.isFinite(retryAfterSec) ? retryAfterSec : null);
         this.backoffUntil = Date.now() + waitMs;
         this.rateLimitRemaining = 0;
         this.lastError = `Massive API rate-limited (HTTP 429). Serving cached news during cooldown.`;
@@ -376,6 +793,7 @@ class MarketDataService {
           }))
         : null;
       if (mapped) {
+        this.backoffStreak = 0;
         this.newsCache.set(cacheKey, { data: mapped, expiresAt: Date.now() + 5 * 60_000 });
         this.lastUpdate = new Date().toISOString();
       }
@@ -390,10 +808,10 @@ class MarketDataService {
   public async scanMarket(filters: Record<string, any> = {}) {
     let externalBars: Record<string, Bar[]> | undefined;
     if (this.isLiveEnabled()) {
-      const targets = [...CORE_LIVE_SCAN_SYMBOLS];
+      const targets = this.getActiveScanUniverse();
       const searchSym = normalizeSymbol(filters?.search);
       if (searchSym && !targets.includes(searchSym)) {
-        targets.push(searchSym);
+        targets.unshift(searchSym);
       }
       const batch = await this.fetchBatchBars(targets, 260);
       if (Object.keys(batch).length > 0) {
@@ -412,7 +830,7 @@ class MarketDataService {
 
   public async getAssetDetail(symbol: string, timeframe = '1D', days = 180) {
     const cleanSym = normalizeSymbol(symbol) || 'SPY';
-    const extBars = await this.fetchBatchBars([cleanSym, 'SPY'], Math.max(260, days), 2);
+    const extBars = await this.fetchBatchBars([cleanSym, 'SPY'], Math.max(260, days), 2, timeframe);
     const strategies = db
       .prepare(`SELECT id, key, name, timeframe, parameters_json, risk_rules_json, enabled FROM strategies`)
       .all()
@@ -462,6 +880,7 @@ class MarketDataService {
       const now = new Date().toISOString();
       this.lastError = null;
       this.backoffUntil = 0;
+      this.backoffStreak = 0;
       this.rateLimitRemaining = Math.max(this.rateLimitRemaining, 5);
       this.lastUpdate = now;
       db.prepare(`UPDATE broker_connections SET status = 'connected', enabled = 1, last_checked_at = ?, last_error = NULL WHERE provider = 'massive'`)
@@ -482,4 +901,3 @@ class MarketDataService {
 }
 
 export const marketData = new MarketDataService();
-

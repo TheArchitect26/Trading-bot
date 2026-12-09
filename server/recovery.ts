@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { db, addAuditLog, addSystemLog, getPaperAccountSummary, getSetting } from './db';
 import { pythonEngine } from './pythonBridge';
+import { uploadBackupToS3 } from './s3Backup';
 
 export type ResponseLevel = 'NORMAL' | 'CAUTION' | 'RESTRICTED' | 'HARD_STOP';
 
@@ -415,6 +416,18 @@ export async function createVerifiedBackup(triggerType: 'manual' | 'scheduled' |
     // Non-fatal retention cleanup warning
   }
 
+  let remoteUpload: Awaited<ReturnType<typeof uploadBackupToS3>> = { attempted: false, ok: false };
+  if (verified) {
+    remoteUpload = await uploadBackupToS3(absPath, checksum);
+    if (remoteUpload.attempted && remoteUpload.ok) {
+      addSystemLog('INFO', 'Backup', `Uploaded verified backup to S3 (${remoteUpload.bucket}/${remoteUpload.key})`);
+      addAuditLog('system', 'DB_BACKUP_S3_UPLOAD', `${remoteUpload.bucket}/${remoteUpload.key}`, `sha256=${checksum.slice(0, 16)}`);
+    } else if (remoteUpload.attempted && !remoteUpload.ok) {
+      addSystemLog('WARN', 'Backup', 'S3 off-host backup upload failed', remoteUpload.error || 'Unknown S3 error');
+      addAuditLog('system', 'DB_BACKUP_S3_FAILED', relPath, remoteUpload.error || 'Unknown S3 error');
+    }
+  }
+
   const record = {
     id: randomUUID(),
     filePath: relPath,
@@ -422,6 +435,7 @@ export async function createVerifiedBackup(triggerType: 'manual' | 'scheduled' |
     dbChecksum: checksum,
     verified,
     triggerType: safeTrigger,
+    remoteUpload,
     createdAt: new Date().toISOString(),
   };
 

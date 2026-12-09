@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Activity } from 'lucide-react';
+import { RefreshCw, Activity, AlertTriangle } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatTimeAgo, cn } from '../lib/format';
 
@@ -19,12 +19,32 @@ export const SystemMonitorPage: React.FC = () => {
     return <div className="h-64 rounded-xl bg-slate-200 dark:bg-slate-800/60 animate-pulse" />;
   }
 
+  const trainerPaused = Boolean(health.trainer?.paused);
+  const aiProbe = health.aiProvider?.probeStatus;
+  const aiProbeAlert = Boolean(aiProbe?.warning || (aiProbe?.checked && !aiProbe?.ok));
+  const aiProbeFailedAll = Boolean(aiProbe?.checked && !aiProbe?.ok);
+
   const services = [
     { name: 'Node Express Backend', status: health.backend.status, detail: `Port ${health.backend.port} · Uptime ${health.backend.uptimeSec}s` },
     { name: 'SQLite WAL Database', status: health.database.status, detail: health.database.path },
     { name: 'Python Quant Engine', status: health.pythonEngine.status, detail: `${health.pythonEngine.engine} · ${health.pythonEngine.universeSize} assets` },
-    { name: 'Market Data Feed', status: health.marketData.mode, detail: `${health.marketData.provider} · Rate ${health.marketData.rateLimitRemaining}/${health.marketData.rateLimitMax}` },
-    { name: 'Gemini AI Provider', status: health.aiProvider.status, detail: `Model ${health.aiProvider.model}` },
+    {
+      name: 'Market Data Feed',
+      status: health.marketData.mode,
+      detail: `${health.marketData.provider} · Rate ${health.marketData.rateLimitRemaining}/${health.marketData.rateLimitMax} · ${health.marketData.persistedBarsTotal ?? 0} real bars`,
+    },
+    {
+      name: 'Auto-Trainer Gate',
+      status: health.trainer?.status || 'PAUSED_NO_LIVE_DATA',
+      detail: `${health.trainer?.readiness?.symbolsReady ?? 0}/${health.trainer?.readiness?.symbolsTotal ?? 0} symbols >= ${health.trainer?.minBarsRequired ?? 250} real bars`,
+    },
+    {
+      name: 'Gemini AI Provider',
+      status: health.aiProvider.status,
+      detail: `Active: ${health.aiProvider.model}${
+        aiProbe?.fallbackUsed ? ` (fallback from ${health.aiProvider.configuredModel})` : ''
+      }`,
+    },
     { name: 'Automated Bot Worker', status: health.bot.status, detail: `Errors: ${health.bot.errorCount} · Last scan ${formatTimeAgo(health.bot.lastScanAt)}` },
     { name: 'WebSocket Stream', status: 'connected', detail: `${health.websocket.connectedClients} active browser client(s)` },
   ];
@@ -45,9 +65,50 @@ export const SystemMonitorPage: React.FC = () => {
         </button>
       </div>
 
+      {trainerPaused && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2.5"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+          <div>
+            <div className="font-bold">Training paused: no live data</div>
+            <div className="mt-0.5 opacity-90">{health.trainer?.reason}</div>
+          </div>
+        </div>
+      )}
+
+      {aiProbeAlert && (
+        <div
+          role="alert"
+          className={cn(
+            'rounded-xl border p-3.5 text-xs flex items-start gap-2.5',
+            aiProbeFailedAll
+              ? 'border-red-500/50 bg-red-500/10 text-red-700 dark:text-red-300'
+              : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+          )}
+        >
+          <AlertTriangle className={cn('w-4 h-4 shrink-0 mt-0.5', aiProbeFailedAll ? 'text-red-500' : 'text-amber-500')} />
+          <div>
+            <div className="font-bold">
+              {aiProbeFailedAll
+                ? 'AI Model Probe Failed — Fail-Safe Sizing Active'
+                : 'AI Model Primary Probe Failed — Fallback Model Active'}
+            </div>
+            <div className="mt-0.5 opacity-95">
+              {aiProbe?.warning || `AI model probe unsuccessful for ${health.aiProvider?.configuredModel}.`}
+            </div>
+            <div className="mt-1 text-[11px] opacity-80">
+              Configured: {health.aiProvider?.configuredModel} · Active: {health.aiProvider?.model} · Fallbacks:{' '}
+              {(health.aiProvider?.fallbackModels || []).join(', ') || 'none'}
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {services.map((s) => {
-          const good = ['healthy', 'ok', 'connected', 'configured', 'live_api', 'SCANNING', 'MANAGING_POSITION'].includes(s.status);
+          const good = ['healthy', 'ok', 'connected', 'configured', 'live_api', 'READY', 'COMPLETED', 'SCANNING', 'MANAGING_POSITION'].includes(s.status);
           return (
             <div key={s.name} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] p-4">
               <div className="text-xs text-slate-500">{s.name}</div>

@@ -1,5 +1,5 @@
-# QuantPilot 24/7 Production Container (Node.js 22 + Python 3 embedded quant worker + SQLite WAL)
-FROM node:22-bookworm-slim AS base
+# QuantPilot 24/7 Production Container (Node.js 22.23.5 + Python 3.11 embedded quant worker + SQLite WAL)
+FROM node:22.23.5-bookworm-slim AS base
 
 # Install Python 3 for the pure-stdlib quant_engine worker
 RUN apt-get update \
@@ -13,8 +13,8 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends make g++ \
   && rm -rf /var/lib/apt/lists/*
 
-COPY package.json ./
-RUN npm install --include=dev --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --include=dev --no-audit --no-fund
 
 COPY . .
 RUN npm run build
